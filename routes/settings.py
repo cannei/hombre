@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import asyncio
 import shutil
 import logging
@@ -9,14 +10,13 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, field_validator
 
-from routes.supabase import get_admin_client, is_admin_configured
+from routes.honcho import VALID_ID, honcho_request as _honcho_request
+from routes.supabase import get_admin_client, is_admin_configured, reset_clients
 from routes.security import _users_cache, ROLE_PERMISSIONS
 
 log = logging.getLogger("hombre")
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
-
-VALID_ID = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 HONCHO_ENV_PATH = os.environ.get("HONCHO_ENV_PATH", "")
 HONCHO_COMPOSE_DIR = os.environ.get("HONCHO_COMPOSE_DIR", "")
@@ -55,6 +55,69 @@ WRITABLE_KEYS = {
     "DREAM_INDUCTION_MODEL_CONFIG__OVERRIDES__BASE_URL",
     "DREAM_INDUCTION_MODEL_CONFIG__TRANSPORT",
 }
+# Memory / dreaming / deriver / summary tunables (Honcho v3.7.0 config.py).
+# Honcho refuses to start on out-of-range values, so each is validated here
+# before it is written to the env file.
+BOOL_KEYS = {
+    "PEER_CARD_ENABLED",
+    "DREAM_ENABLED",
+    "DERIVER_ENABLED",
+    "DERIVER_FLUSH_ENABLED",
+    "SUMMARY_ENABLED",
+}
+INT_RANGES = {
+    "DREAM_DOCUMENT_THRESHOLD": (1, 1000),
+    "DREAM_IDLE_TIMEOUT_MINUTES": (1, 1440),
+    "DREAM_MIN_HOURS_BETWEEN_DREAMS": (1, 72),
+    "DERIVER_WORKERS": (1, 512),
+    "DERIVER_REPRESENTATION_BATCH_MAX_AGE_SECONDS": (0, 604800),
+    "DERIVER_REPRESENTATION_BATCH_TARGET_INPUT_TOKENS": (128, 16384),
+    "SUMMARY_MESSAGES_PER_SHORT_SUMMARY": (1, 100),
+    "SUMMARY_MESSAGES_PER_LONG_SUMMARY": (1, 500),
+}
+DREAM_TYPES = {"omni", "card_refresh"}
+SECRET_KEYS = {"LLM_OPENAI_API_KEY", "LLM_ANTHROPIC_API_KEY", "LLM_GEMINI_API_KEY"}
+
+WRITABLE_KEYS |= BOOL_KEYS | set(INT_RANGES) | {"DREAM_ENABLED_TYPES"} | {
+    "LLM_ANTHROPIC_API_KEY",
+    "LLM_GEMINI_API_KEY",
+}
+
+
+def validate_setting(key: str, value: str) -> str:
+    """Return the normalised value for *key* or raise HTTP 400 if invalid."""
+    value = value.strip()
+    if key in SECRET_KEYS and not value:
+        raise HTTPException(status_code=400, detail=f"invalid_value: {key} must not be empty")
+    if key in BOOL_KEYS:
+        if value.lower() not in ("true", "false"):
+            raise HTTPException(status_code=400, detail=f"invalid_value: {key} must be true or false")
+        return value.lower()
+    if key in INT_RANGES:
+        lo, hi = INT_RANGES[key]
+        if not re.fullmatch(r"\d+", value) or not (lo <= int(value) <= hi):
+            raise HTTPException(status_code=400, detail=f"invalid_value: {key} must be an integer {lo}-{hi}")
+        return value
+    if key == "DREAM_ENABLED_TYPES":
+        extra = {
+            t.strip()
+            for t in os.environ.get("HONCHO_EXTRA_DREAM_TYPES", "").split(",")
+            if t.strip()
+        }
+        allowed_dream_types = DREAM_TYPES | extra
+        try:
+            types = json.loads(value)
+        except ValueError:
+            types = None
+        if not isinstance(types, list) or not types or not all(t in allowed_dream_types for t in types):
+            raise HTTPException(
+                status_code=400,
+                detail='invalid_value: DREAM_ENABLED_TYPES must be a JSON list like ["omni","card_refresh"]',
+            )
+        return json.dumps(types, separators=(",", ":"))
+    return value
+
+
 # Add expanded dialectic level keys (broadcast by write_settings)
 for _level in DIALECTIC_LEVELS:
     for _suffix in _DIALECTIC_VIRTUAL_KEYS.values():
@@ -194,6 +257,10 @@ def write_env_file(path: str, data: dict) -> None:
     if invalid_keys:
         raise HTTPException(status_code=400, detail=f"invalid_keys: {', '.join(sorted(invalid_keys))}")
 
+    # Validate every value before touching the file.
+    for key, value in data.items():
+        validate_setting(key, sanitize_value(str(value)))
+
     # Backup to writable directory before modifying
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     backup_path = BACKUP_DIR / (env_path.name + ".bak")
@@ -201,11 +268,11 @@ def write_env_file(path: str, data: dict) -> None:
 
     content = env_path.read_text()
     for key, value in data.items():
-        sanitized = sanitize_value(str(value))
+        sanitized = validate_setting(key, sanitize_value(str(value)))
         pattern = rf"^{re.escape(key)}=.*$"
         new_line = f"{key}={sanitized}"
         if re.search(pattern, content, re.MULTILINE):
-            content = re.sub(pattern, new_line, content, flags=re.MULTILINE)
+            content = re.sub(pattern, lambda _: new_line, content, flags=re.MULTILINE)
         else:
             content = content.rstrip() + "\n" + new_line + "\n"
     env_path.write_text(content)
@@ -224,7 +291,18 @@ async def read_settings(request: Request):
     await _audit("settings.read", user=user)
     sections = {
         "llm": {
-            "LLM_OPENAI_API_KEY": env.get("LLM_OPENAI_API_KEY", ""),
+            # Never return credentials to the browser; blank means unchanged.
+            "LLM_OPENAI_API_KEY": "",
+            "LLM_ANTHROPIC_API_KEY": "",
+            "LLM_GEMINI_API_KEY": "",
+        },
+        "memory": {
+            "PEER_CARD_ENABLED": env.get("PEER_CARD_ENABLED", ""),
+            "DREAM_ENABLED": env.get("DREAM_ENABLED", ""),
+            "DREAM_ENABLED_TYPES": env.get("DREAM_ENABLED_TYPES", ""),
+            "DREAM_DOCUMENT_THRESHOLD": env.get("DREAM_DOCUMENT_THRESHOLD", ""),
+            "DREAM_IDLE_TIMEOUT_MINUTES": env.get("DREAM_IDLE_TIMEOUT_MINUTES", ""),
+            "DREAM_MIN_HOURS_BETWEEN_DREAMS": env.get("DREAM_MIN_HOURS_BETWEEN_DREAMS", ""),
         },
         "embeddings": {
             "EMBEDDING_MODEL_CONFIG__MODEL": env.get("EMBEDDING_MODEL_CONFIG__MODEL", ""),
@@ -236,6 +314,11 @@ async def read_settings(request: Request):
             "DERIVER_MODEL_CONFIG__MODEL": env.get("DERIVER_MODEL_CONFIG__MODEL", ""),
             "DERIVER_MODEL_CONFIG__OVERRIDES__BASE_URL": env.get("DERIVER_MODEL_CONFIG__OVERRIDES__BASE_URL", ""),
             "DERIVER_MODEL_CONFIG__TRANSPORT": env.get("DERIVER_MODEL_CONFIG__TRANSPORT", ""),
+            "DERIVER_ENABLED": env.get("DERIVER_ENABLED", ""),
+            "DERIVER_WORKERS": env.get("DERIVER_WORKERS", ""),
+            "DERIVER_FLUSH_ENABLED": env.get("DERIVER_FLUSH_ENABLED", ""),
+            "DERIVER_REPRESENTATION_BATCH_MAX_AGE_SECONDS": env.get("DERIVER_REPRESENTATION_BATCH_MAX_AGE_SECONDS", ""),
+            "DERIVER_REPRESENTATION_BATCH_TARGET_INPUT_TOKENS": env.get("DERIVER_REPRESENTATION_BATCH_TARGET_INPUT_TOKENS", ""),
         },
         "dialectic": {
             "DIALECTIC_MODEL": env.get("DIALECTIC_LEVELS__minimal__MODEL_CONFIG__MODEL", ""),
@@ -246,6 +329,9 @@ async def read_settings(request: Request):
             "SUMMARY_MODEL_CONFIG__MODEL": env.get("SUMMARY_MODEL_CONFIG__MODEL", ""),
             "SUMMARY_MODEL_CONFIG__OVERRIDES__BASE_URL": env.get("SUMMARY_MODEL_CONFIG__OVERRIDES__BASE_URL", ""),
             "SUMMARY_MODEL_CONFIG__TRANSPORT": env.get("SUMMARY_MODEL_CONFIG__TRANSPORT", ""),
+            "SUMMARY_ENABLED": env.get("SUMMARY_ENABLED", ""),
+            "SUMMARY_MESSAGES_PER_SHORT_SUMMARY": env.get("SUMMARY_MESSAGES_PER_SHORT_SUMMARY", ""),
+            "SUMMARY_MESSAGES_PER_LONG_SUMMARY": env.get("SUMMARY_MESSAGES_PER_LONG_SUMMARY", ""),
         },
         "dream": {
             "DREAM_DEDUCTION_MODEL_CONFIG__MODEL": env.get("DREAM_DEDUCTION_MODEL_CONFIG__MODEL", ""),
@@ -257,9 +343,11 @@ async def read_settings(request: Request):
         },
         "advanced": {
             "VECTOR_STORE_TYPE": env.get("VECTOR_STORE_TYPE", ""),
+            "AUTH_USE_AUTH": env.get("AUTH_USE_AUTH", ""),
             "CACHE_ENABLED": env.get("CACHE_ENABLED", ""),
-            "CACHE_URL": env.get("CACHE_URL", ""),
-            "DB_CONNECTION_URI": env.get("DB_CONNECTION_URI", ""),
+            # Connection strings can contain passwords; do not return them.
+            "CACHE_URL": "",
+            "DB_CONNECTION_URI": "",
         },
     }
     return {"sections": sections, "env_path": HONCHO_ENV_PATH}
@@ -357,6 +445,7 @@ async def write_supabase_settings(req: SupabaseWriteRequest, request: Request):
             os.environ[key] = value
         elif key in os.environ:
             del os.environ[key]
+    reset_clients()
 
     await _audit("settings.supabase.write", user=user, detail=f"keys={list(data.keys())}")
     return {"status": "ok"}
@@ -503,20 +592,21 @@ class DashboardUsersRequest(BaseModel):
     users: list[DashboardUser]
 
 
-def _write_dashboard_users_to_env(users: list[DashboardUser]) -> None:
-    """Write the DASHBOARD_USERS env var to the Honcho .env file."""
-    env_path = Path(HONCHO_ENV_PATH)
-    if not env_path.exists():
-        raise HTTPException(status_code=404, detail="env_file_not_found")
+def _write_dashboard_users_to_env(
+    users: list[DashboardUser],
+    fallback_passwords: dict[str, str] | None = None,
+) -> None:
+    """Write the DASHBOARD_USERS env var to Hombre's own .env file."""
+    env_path = _HOMBRE_ENV_PATH
+    content = env_path.read_text() if env_path.exists() else ""
 
     # Read existing passwords from current env to preserve when None provided
-    existing_passwords = {}
-    content = env_path.read_text()
+    existing_passwords: dict[str, str] = dict(fallback_passwords or {})
     match = re.search(r"^DASHBOARD_USERS=(.*)$", content, re.MULTILINE)
     if match:
         for entry in match.group(1).split(","):
             parts = entry.split(":", 2)
-            if len(parts) == 3:
+            if len(parts) == 3 and parts[1]:
                 existing_passwords[parts[0]] = parts[1]
 
     entries = ",".join([
@@ -527,12 +617,16 @@ def _write_dashboard_users_to_env(users: list[DashboardUser]) -> None:
 
     pattern = r"^DASHBOARD_USERS=.*$"
     if re.search(pattern, content, re.MULTILINE):
-        content = re.sub(pattern, new_line, content, flags=re.MULTILINE)
+        content = re.sub(pattern, lambda _: new_line, content, flags=re.MULTILINE)
     else:
-        content = content.rstrip() + "\n" + new_line + "\n"
+        content = (content.rstrip() + "\n" if content.strip() else "") + new_line + "\n"
 
-    backup_path = env_path.parent / (env_path.name + ".bak")
-    shutil.copy2(env_path, backup_path)
+    if env_path.exists():
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        backup_path = BACKUP_DIR / (env_path.name + ".bak")
+        shutil.copy2(env_path, backup_path)
+
+    env_path.parent.mkdir(parents=True, exist_ok=True)
     env_path.write_text(content)
 
 
@@ -558,32 +652,36 @@ async def list_users(request: Request):
 
 @router.post("/users")
 async def update_users(req: DashboardUsersRequest, request: Request):
-    """Update dashboard users — writes env file + updates in-memory cache."""
+    """Update dashboard users — writes Hombre's .env file + updates in-memory cache."""
     user = _get_user(request)
     permissions = getattr(request.state, "permissions", set())
     if "settings" not in permissions:
         raise HTTPException(status_code=403, detail="forbidden")
 
-    _require_env_path()
-
-    # Validate roles
+    # Validate usernames, passwords, and roles
     for u in req.users:
+        if not VALID_ID.match(u.username):
+            raise HTTPException(status_code=400, detail=f"invalid_username: {u.username}")
+        if u.password is not None and any(ch in u.password for ch in (":", ",", "\r", "\n")):
+            raise HTTPException(status_code=400, detail="invalid_password_characters")
         if u.role not in ROLE_PERMISSIONS:
             raise HTTPException(
                 status_code=400,
                 detail=f"invalid_role: {u.role} (valid: {', '.join(sorted(ROLE_PERMISSIONS))})",
             )
 
+    # Snapshot existing passwords before mutating _users_cache
+    existing_passwords = {uname: info.get("password", "") for uname, info in _users_cache.items()}
+
     # CRITICAL FIX: _write_dashboard_users_to_env() calls shutil.copy2(),
     # Path.read_text(), and Path.write_text() — synchronous I/O.
-    await asyncio.to_thread(_write_dashboard_users_to_env, req.users)
+    await asyncio.to_thread(_write_dashboard_users_to_env, req.users, existing_passwords)
 
     # Update the in-memory cache (same dict object the middleware references)
     # Preserve existing passwords when not provided (None)
     _users_cache.clear()
     for u in req.users:
-        existing = _users_cache.get(u.username, {})
-        password = u.password if u.password is not None else existing.get("password", "")
+        password = u.password if u.password is not None else existing_passwords.get(u.username, "")
         _users_cache[u.username] = {"password": password, "role": u.role}
 
     await _audit("settings.users.write", user=user, detail=f"users={[u.username for u in req.users]}")
@@ -595,70 +693,15 @@ async def update_users(req: DashboardUsersRequest, request: Request):
 sync_router = APIRouter(prefix="/api/sync", tags=["sync"])
 
 
-def _get_honcho_client():
-    """Get the httpx client from the running app module."""
-    import sys
-
-    for key in ("app", "__main__"):
-        mod = sys.modules.get(key)
-        if mod is not None and getattr(mod, "_client", None) is not None:
-            return mod._client
-    return None
-
-
-async def _honcho_request(method: str, path: str, body=None):
-    """Make a request to the Honcho API through the app's httpx client."""
-    client = _get_honcho_client()
-    if client is None:
-        raise HTTPException(status_code=503, detail="honcho_client_not_ready")
-
-    import httpx as _httpx
-    try:
-        if method == "GET":
-            resp = await client.get(path)
-        elif method == "POST":
-            resp = await client.post(path, json=body or {})
-        else:
-            raise HTTPException(status_code=400, detail=f"unsupported_method: {method}")
-
-        if resp.status_code >= 400:
-            detail = ""
-            try:
-                resp_json = resp.json()
-                if isinstance(resp_json, dict) and "detail" in resp_json:
-                    detail = resp_json["detail"]
-                else:
-                    detail = resp_json
-            except Exception:
-                detail = resp.text
-            log.warning("Honcho API error %d on %s %s: %s", resp.status_code, method, path, detail)
-            raise HTTPException(status_code=resp.status_code, detail=detail)
-
-        try:
-            return resp.json()
-        except Exception:
-            return resp.text
-
-    except _httpx.ConnectError as e:
-        log.error("Honcho unreachable during %s %s: %s", method, path, e)
-        raise HTTPException(status_code=502, detail="honcho_unreachable")
-    except _httpx.TimeoutException as e:
-        log.error("Honcho timeout on %s %s: %s", method, path, e)
-        raise HTTPException(status_code=504, detail="honcho_timeout")
-    except _httpx.TransportError as e:
-        log.error("Honcho transport error on %s %s: %s", method, path, e)
-        raise HTTPException(status_code=502, detail=f"honcho_transport_error: {e}")
-    except HTTPException:
-        raise
-    except Exception as e:
-        log.error("Honcho request failed: %s %s %s — %s", method, path, body, e)
-        raise HTTPException(status_code=502, detail="honcho_proxy_error")
-
-
 class SyncTriggerRequest(BaseModel):
     workspace_id: str
     observer: str | None = None
+    # Peer being observed; Honcho defaults to the observer (self-card).
+    observed: str | None = None
+    # Forward-compatible: allow any valid identifier (e.g. "omni", "card_refresh", or future types).
     dream_type: str = "omni"
+    # card_refresh only: rebuild the card from stored conclusions.
+    rebuild: bool = False
 
 
 @sync_router.post("/trigger")
@@ -671,6 +714,11 @@ async def trigger_sync(req: SyncTriggerRequest, request: Request):
     """
     if not VALID_ID.match(req.workspace_id):
         raise HTTPException(status_code=400, detail="invalid_workspace_id")
+    if not VALID_ID.match(req.dream_type):
+        raise HTTPException(status_code=400, detail="invalid_dream_type")
+    for peer_field in (req.observer, req.observed):
+        if peer_field and not VALID_ID.match(peer_field):
+            raise HTTPException(status_code=400, detail="invalid_peer_id")
 
     user = _get_user(request)
 
@@ -680,7 +728,7 @@ async def trigger_sync(req: SyncTriggerRequest, request: Request):
         try:
             peers_data = await _honcho_request(
                 "POST",
-                f"/v3/workspaces/{req.workspace_id}/peers/list",
+                f"/workspaces/{req.workspace_id}/peers/list",
                 body={"filters": {}},
             )
             items = peers_data.get("items", []) if isinstance(peers_data, dict) else []
@@ -699,8 +747,12 @@ async def trigger_sync(req: SyncTriggerRequest, request: Request):
 
     log.info("Triggering manual sync for workspace %s (observer=%s, dream_type=%s)", req.workspace_id, observer, req.dream_type)
     try:
-        body = {"observer": observer, "dream_type": req.dream_type}
-        result = await _honcho_request("POST", f"/v3/workspaces/{req.workspace_id}/schedule_dream", body=body)
+        body: dict = {"observer": observer, "dream_type": req.dream_type}
+        if req.observed:
+            body["observed"] = req.observed
+        if req.rebuild:
+            body["rebuild"] = True
+        result = await _honcho_request("POST", f"/workspaces/{req.workspace_id}/schedule_dream", body=body)
         return {"status": "sync_triggered", "workspace_id": req.workspace_id, "result": result}
     except HTTPException as e:
         log.warning("Sync trigger failed for %s: %s", req.workspace_id, e.detail)
@@ -719,7 +771,7 @@ async def sync_status(wid: str, request: Request):
     _audit_fire_and_forget("sync.status", user=user, detail=f"workspace={wid}")
 
     try:
-        result = await _honcho_request("GET", f"/v3/workspaces/{wid}/queue/status")
+        result = await _honcho_request("GET", f"/workspaces/{wid}/queue/status")
         return result
     except HTTPException as e:
         log.warning("Sync status failed for %s: %s", wid, e.detail)

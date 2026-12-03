@@ -129,13 +129,15 @@ const App = {
 
   async checkSupabaseAuth() {
     try {
-      const r = await fetch('/api/auth/status');
+      const token = localStorage.getItem('hombre_auth_token');
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      const r = await fetch('/api/auth/status', { headers, cache: 'no-store' });
       if (!r.ok) {
         this.state.supabaseConfigured = false;
         this.state.user = null;
       } else {
         const d = await r.json();
-        this.state.supabaseConfigured = d.configured || false;
+        this.state.supabaseConfigured = d.supabase_configured ?? d.configured ?? false;
         this.state.user = d.user || null;
       }
     } catch {
@@ -147,17 +149,7 @@ const App = {
 
   async loadWorkspaces() {
     try {
-      const r = await fetch('/api/workspaces/list', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}'
-      });
-      if (!r.ok) {
-        let msg = `API error: ${r.status}`;
-        try { const e = await r.json(); msg = e.detail || e.error || msg; } catch {}
-        throw new Error(msg);
-      }
-      const d = await r.json();
+      const d = await this.api('workspaces/list', { body: {} });
       this.state.workspaces = d.items || [];
       const savedWs = localStorage.getItem('hombre_workspace');
       if (savedWs && this.state.workspaces.find(w => w.id === savedWs)) {
@@ -215,6 +207,9 @@ const App = {
       case 'chat': ChatTab.render(main); break;
       case 'conclusions': ConclusionsTab.render(main); break;
       case 'messages': MessagesTab.render(main); break;
+      case 'dreams': DreamsTab.render(main); break;
+      case 'search': SearchTab.render(main); break;
+      case 'config': ConfigTab.render(main); break;
       case 'settings': SettingsTab.render(main); break;
       case 'logs': LogsTab.render(main); break;
     }
@@ -222,9 +217,10 @@ const App = {
 
   async api(path, opts = {}) {
     const method = opts.method || 'POST';
+    const isFormData = typeof FormData !== 'undefined' && opts.body instanceof FormData;
     const fetchOpts = {
       method,
-      headers: { 'Content-Type': 'application/json' },
+      headers: isFormData ? {} : { 'Content-Type': 'application/json' },
       // Bypass the HTTP cache for every request so polls always see fresh
       // data. Safe to set unconditionally — `no-store` is a no-op for
       // non-cacheable methods/responses (e.g. POST).
@@ -235,14 +231,17 @@ const App = {
       fetchOpts.headers['Authorization'] = `Bearer ${token}`;
     }
     if (opts.body !== undefined && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-      fetchOpts.body = JSON.stringify(opts.body);
+      fetchOpts.body = isFormData ? opts.body : JSON.stringify(opts.body);
     }
     const r = await fetch(`/api/${path}`, fetchOpts);
     if (!r.ok) {
       let msg = `API error: ${r.status}`;
       try { const e = await r.json(); msg = e.detail || e.error || msg; } catch {}
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = r.status;
+      throw err;
     }
+    if (r.status === 204 || r.status === 205) return null;
     return r.json();
   },
 
@@ -342,19 +341,20 @@ const App = {
 
     container.classList.remove('hidden');
 
-    const email = this.state.user.email || 'user';
+    const email = typeof this.state.user === 'string'
+      ? this.state.user
+      : (this.state.user.email || this.state.user.id || 'user');
     const initials = email.charAt(0).toUpperCase();
-    const isBasicAuth = !this.state.supabaseConfigured && (this.state.basicAuthUser || false);
-    
+
     container.innerHTML = `
       <div class="auth-user">
         <div class="auth-avatar">${this.escapeHtml(initials)}</div>
         <span class="auth-name">${this.escapeHtml(email)}</span>
       </div>
       <div class="text-xs text-muted mb-2" style="text-align:center">
-        ${isBasicAuth ? 'Basic Auth — close browser to fully log out' : 'Supabase Auth'}
+        Supabase Auth
       </div>
-      <button class="btn btn-ghost btn-sm w-full" data-action="logout">${isBasicAuth ? 'Clear Session' : 'Sign Out'}</button>
+      <button class="btn btn-ghost btn-sm w-full" data-action="logout">Sign Out</button>
     `;
   },
 
@@ -369,11 +369,11 @@ const App = {
   },
 
   escapeHtml(s) {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   },
 
   escapeAttr(s) {
-    return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   },
 
   /* ─── Shared Pagination Helper ─── */
@@ -854,18 +854,7 @@ const ExportImport = {
     }
 
     try {
-      const response = await fetch(`/api/export/workspace/${encodeURIComponent(wsId)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-      });
-
-      if (!response.ok) {
-        let msg = `Export failed: ${response.status}`;
-        try { const e = await response.json(); msg = e.detail || msg; } catch {}
-        throw new Error(msg);
-      }
-
-      const data = await response.json();
+      const data = await App.api(`export/workspace/${encodeURIComponent(wsId)}`, { body: {} });
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -892,18 +881,7 @@ const ExportImport = {
     formData.append('file', file);
 
     try {
-      const response = await fetch('/api/export/import/workspace', {
-        method: 'POST',
-        body: formData,
-      });
-
-      if (!response.ok) {
-        let msg = `Import preview failed: ${response.status}`;
-        try { const e = await response.json(); msg = e.detail || msg; } catch {}
-        throw new Error(msg);
-      }
-
-      return await response.json();
+      return await App.api('export/import/workspace', { body: formData });
     } catch (e) {
       App.toast(`Import preview failed: ${e.message}`, 'error');
       return null;
@@ -912,24 +890,14 @@ const ExportImport = {
 
   async confirmImport(workspaceId, data, strategy, idMapping) {
     try {
-      const response = await fetch('/api/export/import/confirm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      return await App.api('export/import/confirm', {
+        body: {
           workspace_id: workspaceId,
           data: data,
           conflict_strategy: strategy,
           id_mapping: idMapping || {},
-        }),
+        },
       });
-
-      if (!response.ok) {
-        let msg = `Import failed: ${response.status}`;
-        try { const e = await response.json(); msg = e.detail || msg; } catch {}
-        throw new Error(msg);
-      }
-
-      return await response.json();
     } catch (e) {
       App.toast(`Import failed: ${e.message}`, 'error');
       return null;
@@ -1286,7 +1254,7 @@ const PeersTab = {
       const id = document.getElementById('modal-input').value.trim();
       if (!id) return;
       const ws = App.state.workspace;
-      await App.api(`workspaces/${ws.id}/peers/create`, { body: { id } });
+      await App.api(`workspaces/${ws.id}/peers`, { body: { id } });
       Modal.close();
       await App.loadPeersAndSessions();
       App.renderTab(App.state.activeTab);
@@ -1407,24 +1375,135 @@ const PeersTab = {
     const cardBox = document.getElementById(`peer-card-${peerId}`);
 
     try {
-      const [repr, card] = await Promise.all([
-        App.api(`workspaces/${ws.id}/peers/${peerId}/representation`, { body: {} }),
-        App.api(`workspaces/${ws.id}/peers/${peerId}/card`, { method: 'GET' }),
-      ]);
-
+      const repr = await App.api(`workspaces/${ws.id}/peers/${peerId}/representation`, { body: {} });
       reprBox.textContent = repr.representation || 'No representation yet';
-
-      if (card.peer_card && card.peer_card.length > 0) {
-        cardBox.innerHTML = `<div class="peer-card-list">${card.peer_card.map(c =>
-          `<div class="peer-card-item">${App.escapeHtml(c)}</div>`
-        ).join('')}</div>`;
-      } else {
-        cardBox.innerHTML = '<div class="text-sm text-muted">No card yet</div>';
-      }
     } catch {
       reprBox.textContent = 'Failed to load';
-      cardBox.innerHTML = '<div class="text-sm text-muted">Failed to load</div>';
     }
+
+    this.renderCardPanel(peerId);
+  },
+
+  /* ─── Peer card: view / refresh / edit ─── */
+
+  cardPath(peerId, target) {
+    const ws = App.state.workspace;
+    const q = target ? `?target=${encodeURIComponent(target)}` : '';
+    return `workspaces/${ws.id}/peers/${peerId}/card${q}`;
+  },
+
+  currentTarget(peerId) {
+    const sel = document.getElementById(`peer-card-target-${peerId}`);
+    return sel ? sel.value : '';
+  },
+
+  renderCardPanel(peerId) {
+    const cardBox = document.getElementById(`peer-card-${peerId}`);
+    if (!cardBox) return;
+    const others = App.state.peers.filter(p => p.id !== peerId);
+    const prev = this.currentTarget(peerId);
+    const options = [`<option value="">Own card</option>`]
+      .concat(others.map(p => `<option value="${App.escapeAttr(p.id)}"${p.id === prev ? ' selected' : ''}>About ${App.escapeHtml(p.id)}</option>`))
+      .join('');
+    cardBox.innerHTML = `
+      <div class="flex gap-2 mb-2" style="align-items:center;flex-wrap:wrap">
+        <select class="input" id="peer-card-target-${App.escapeAttr(peerId)}" style="width:auto" title="Whose card, from this peer's perspective">${options}</select>
+        <button class="btn btn-ghost btn-sm" id="peer-card-refresh-${App.escapeAttr(peerId)}" title="Ask Honcho to rebuild this card from conclusions">Refresh card</button>
+        <button class="btn btn-ghost btn-sm" id="peer-card-edit-${App.escapeAttr(peerId)}">Edit</button>
+      </div>
+      <div id="peer-card-body-${App.escapeAttr(peerId)}"><div class="loading-overlay"><div class="spinner"></div></div></div>
+    `;
+    document.getElementById(`peer-card-target-${peerId}`).addEventListener('change', () => this.loadCard(peerId));
+    document.getElementById(`peer-card-refresh-${peerId}`).addEventListener('click', () => this.refreshCard(peerId));
+    document.getElementById(`peer-card-edit-${peerId}`).addEventListener('click', () => this.editCard(peerId));
+    return this.loadCard(peerId);
+  },
+
+  async loadCard(peerId) {
+    const body = document.getElementById(`peer-card-body-${peerId}`);
+    if (!body) return null;
+    const target = this.currentTarget(peerId);
+    const workspaceId = App.state.workspace?.id;
+    delete body.dataset.entries;
+    try {
+      const card = await App.api(this.cardPath(peerId, target), { method: 'GET' });
+      if (document.getElementById(`peer-card-body-${peerId}`) !== body ||
+          App.state.workspace?.id !== workspaceId || this.currentTarget(peerId) !== target ||
+          body.querySelector('textarea')) return null;
+      const entries = Array.isArray(card.peer_card) ? card.peer_card : [];
+      body.dataset.entries = JSON.stringify(entries);
+      body.innerHTML = entries.length > 0
+        ? `<div class="peer-card-list">${entries.map(c => `<div class="peer-card-item">${App.escapeHtml(c)}</div>`).join('')}</div>`
+        : '<div class="text-sm text-muted">No card yet. Use "Refresh card" to build one from conclusions, or "Edit" to write one.</div>';
+      return entries;
+    } catch {
+      body.innerHTML = '<div class="text-sm text-muted">Failed to load</div>';
+      return null;
+    }
+  },
+
+  async refreshCard(peerId) {
+    const ws = App.state.workspace;
+    const btn = document.getElementById(`peer-card-refresh-${peerId}`);
+    const target = this.currentTarget(peerId);
+    const before = (document.getElementById(`peer-card-body-${peerId}`) || {}).dataset?.entries;
+    if (btn) btn.disabled = true;
+    try {
+      // card_refresh only rewrites the card; the sync button's "omni" dream may skip it.
+      await App.api('sync/trigger', {
+        body: { workspace_id: ws.id, observer: peerId, observed: target || undefined, dream_type: 'card_refresh' },
+      });
+      App.toast('Card refresh started', 'success');
+    } catch (e) {
+      App.toast(`Card refresh failed: ${e.message}`, 'error');
+      if (btn) btn.disabled = false;
+      return;
+    }
+    // Poll for the card to change (the dream runs in the background).
+    for (let i = 0; i < 18; i++) {
+      await new Promise(r => setTimeout(r, 5000));
+      const body = document.getElementById(`peer-card-body-${peerId}`);
+      if (!body || App.state.workspace?.id !== ws.id || this.currentTarget(peerId) !== target || body.querySelector('textarea')) break;
+      const entries = await this.loadCard(peerId);
+      if (entries && JSON.stringify(entries) !== before) {
+        App.toast('Card updated', 'success');
+        break;
+      }
+    }
+    if (btn) btn.disabled = false;
+  },
+
+  editCard(peerId) {
+    const body = document.getElementById(`peer-card-body-${peerId}`);
+    if (!body || !body.dataset.entries) {
+      App.toast('Load the card successfully before editing', 'warning');
+      return;
+    }
+    const target = this.currentTarget(peerId);
+    let entries = [];
+    try { entries = JSON.parse(body.dataset.entries); } catch { return; }
+    body.innerHTML = `
+      <textarea class="input" id="peer-card-text-${App.escapeAttr(peerId)}" rows="8" style="width:100%;font-family:monospace;font-size:12px" placeholder="One entry per line"></textarea>
+      <div class="flex gap-2 mt-2">
+        <button class="btn btn-primary btn-sm" id="peer-card-save-${App.escapeAttr(peerId)}">Save</button>
+        <button class="btn btn-ghost btn-sm" id="peer-card-cancel-${App.escapeAttr(peerId)}">Cancel</button>
+      </div>
+    `;
+    const ta = document.getElementById(`peer-card-text-${peerId}`);
+    ta.value = entries.join('\n');
+    document.getElementById(`peer-card-cancel-${peerId}`).addEventListener('click', () => this.loadCard(peerId));
+    document.getElementById(`peer-card-save-${peerId}`).addEventListener('click', async () => {
+      const lines = ta.value.split('\n').map(l => l.trim()).filter(Boolean);
+      try {
+        if (this.currentTarget(peerId) !== target) throw new Error('Card target changed; reopen the editor');
+        await App.api(this.cardPath(peerId, target), { method: 'PUT', body: { peer_card: lines } });
+        App.toast('Card saved', 'success');
+      } catch (e) {
+        App.toast(`Save failed: ${e.message}`, 'error');
+        return;
+      }
+      this.loadCard(peerId);
+    });
   }
 };
 
@@ -1506,6 +1585,7 @@ const SessionsTab = {
                       <div class="loading-overlay"><div class="spinner"></div></div>
                     </div>
                     <div id="session-summary-${App.escapeHtml(s.id)}" class="hidden mt-3"></div>
+                    <div id="session-peers-${App.escapeHtml(s.id)}" class="mt-3"></div>
                   </div>
                 </td>
               </tr>
@@ -1557,7 +1637,7 @@ const SessionsTab = {
       const id = document.getElementById('modal-input').value.trim();
       if (!id) return;
       const ws = App.state.workspace;
-      await App.api(`workspaces/${ws.id}/sessions/create`, { body: { id } });
+      await App.api(`workspaces/${ws.id}/sessions`, { body: { id } });
       Modal.close();
       await App.loadPeersAndSessions();
       App.renderTab(App.state.activeTab);
@@ -1574,6 +1654,7 @@ const SessionsTab = {
     }
 
     expandRow.classList.remove('hidden');
+    if (typeof SessionPeers !== 'undefined') SessionPeers.load(sessionId);
     const msgBox = document.getElementById(`session-messages-${sessionId}`);
     const ws = App.state.workspace;
 
@@ -2547,6 +2628,7 @@ const SettingsTab = {
     const sectionDefs = [
       { key: 'llm', title: 'LLM Provider', icon: '🔑', expanded: true },
       { key: 'embeddings', title: 'Embeddings', icon: '📐', expanded: true },
+      { key: 'memory', title: 'Memory & Dreaming', icon: '🧠', expanded: true },
       { key: 'deriver', title: 'Deriver (Background Worker)', icon: '⚙️', expanded: false },
       { key: 'dialectic', title: 'LLM Model (Dialectic)', icon: '💬', expanded: false },
       { key: 'summary', title: 'Summary', icon: '📝', expanded: false },
@@ -3258,7 +3340,43 @@ const SettingsTab = {
     );
   },
 
+  // Honcho v3.7.0 tunables: control type, label and help text.
+  FIELD_META: {
+    PEER_CARD_ENABLED: { type: 'bool', label: 'Peer cards enabled', help: 'Master switch. Cards are only written by dreams (card_refresh, or omni when the model decides to).' },
+    DREAM_ENABLED: { type: 'bool', label: 'Dreaming enabled', help: 'Background consolidation that deduces/induces new conclusions.' },
+    DREAM_ENABLED_TYPES: { type: 'text', label: 'Enabled dream types', help: 'JSON list. Only "omni" is scheduled automatically; "card_refresh" runs only when you trigger it (Dreams tab / Refresh card).' },
+    DREAM_DOCUMENT_THRESHOLD: { type: 'int', min: 1, max: 1000, label: 'Conclusions before a dream', help: 'New conclusions needed to schedule a dream (1-1000, default 50).' },
+    DREAM_IDLE_TIMEOUT_MINUTES: { type: 'int', min: 1, max: 1440, label: 'Idle minutes before a dream', help: 'Peer must be idle this long (default 60).' },
+    DREAM_MIN_HOURS_BETWEEN_DREAMS: { type: 'int', min: 1, max: 72, label: 'Min hours between dreams', help: 'Cooldown per peer (default 8).' },
+    DERIVER_ENABLED: { type: 'bool', label: 'Deriver enabled', help: 'Turns message processing into conclusions.' },
+    DERIVER_WORKERS: { type: 'int', min: 1, max: 512, label: 'Workers', help: 'Concurrency per deriver process.' },
+    DERIVER_FLUSH_ENABLED: { type: 'bool', label: 'Flush immediately', help: 'Process every message at once instead of batching (more, smaller model calls).' },
+    DERIVER_REPRESENTATION_BATCH_MAX_AGE_SECONDS: { type: 'int', min: 0, max: 604800, label: 'Batch max age (s)', help: 'Wait at most this long for a batch to fill (default 1800).' },
+    DERIVER_REPRESENTATION_BATCH_TARGET_INPUT_TOKENS: { type: 'int', min: 128, max: 16384, label: 'Batch target tokens', help: 'New-message tokens needed to process a batch (default 1024).' },
+    SUMMARY_ENABLED: { type: 'bool', label: 'Summaries enabled', help: '' },
+    SUMMARY_MESSAGES_PER_SHORT_SUMMARY: { type: 'int', min: 1, max: 100, label: 'Messages per short summary', help: 'Default 20.' },
+    SUMMARY_MESSAGES_PER_LONG_SUMMARY: { type: 'int', min: 1, max: 500, label: 'Messages per long summary', help: 'Default 60.' },
+  },
+
   renderField(key, value) {
+    const meta = this.FIELD_META[key];
+    if (meta) {
+      const cur = this.dirty[key] !== undefined ? this.dirty[key] : value;
+      const help = meta.help ? `<div class="text-xs text-muted" style="margin-top:2px">${App.escapeHtml(meta.help)}</div>` : '';
+      let control;
+      if (meta.type === 'bool') {
+        const v = String(cur).toLowerCase();
+        control = `<select class="input" data-key="${App.escapeAttr(key)}">
+          <option value=""${v === '' ? ' selected' : ''}>Honcho default (unset)</option>
+          <option value="true"${v === 'true' ? ' selected' : ''}>On</option>
+          <option value="false"${v === 'false' ? ' selected' : ''}>Off</option></select>`;
+      } else if (meta.type === 'int') {
+        control = `<input type="number" class="input" data-key="${App.escapeAttr(key)}" min="${meta.min}" max="${meta.max}" value="${App.escapeAttr(cur)}" placeholder="Honcho default">`;
+      } else {
+        control = `<input type="text" class="input" data-key="${App.escapeAttr(key)}" value="${App.escapeAttr(cur)}" placeholder="Honcho default">`;
+      }
+      return `<div class="settings-field"><label>${App.escapeHtml(meta.label)}</label>${control}${help}</div>`;
+    }
     const isApiKey = key.includes('API_KEY');
     const isUrl = key.includes('BASE_URL') || key.includes('CACHE_URL') || key.includes('DB_CONNECTION');
     const isNumber = key.includes('DIMENSIONS');
@@ -3269,11 +3387,12 @@ const SettingsTab = {
     const friendlyKey = key.split('__').slice(-2).join(' > ');
 
     if (isApiKey) {
+      // The server never returns key values; this is a write-only field.
       return `
         <div class="settings-field">
           <label>${App.escapeHtml(label)}</label>
           <div class="settings-masked">
-            <input type="password" class="input" data-key="${App.escapeAttr(key)}" value="${App.escapeAttr(displayValue)}" ${isReadonly ? 'readonly' : ''}>
+            <input type="password" class="input" data-key="${App.escapeAttr(key)}" value="${App.escapeAttr(this.dirty[key] !== undefined ? this.dirty[key] : '')}" ${isReadonly ? 'readonly' : ''} placeholder="Leave blank to keep existing key">
             <button class="settings-mask-toggle" data-action="toggle-mask" data-key="${App.escapeAttr(key)}">show</button>
           </div>
         </div>
@@ -3338,7 +3457,7 @@ const SettingsTab = {
       });
     });
 
-    el.querySelectorAll('input[data-key]').forEach(input => {
+    el.querySelectorAll('input[data-key], select[data-key]').forEach(input => {
       input.addEventListener('input', () => {
         this.dirty[input.dataset.key] = input.value;
         this.updateDirtyIndicators(el);
@@ -3377,12 +3496,27 @@ const SettingsTab = {
     applyBtn.textContent = 'Saving...';
 
     try {
+      // Blank = "leave at Honcho's default": never write an empty value for a typed
+      // tunable, because Honcho refuses to start on an empty bool/int.
+      const payload = {};
+      for (const [k, v] of Object.entries(this.dirty)) {
+        // Blank = "leave at Honcho's default": never write an empty value for a typed
+        // tunable or an API key (the server blanks key fields, so an untouched key
+        // field must not erase the key in .env).
+        if (String(v).trim() === '' && (this.FIELD_META[k] || k.includes('API_KEY'))) continue;
+        payload[k] = v;
+      }
       const writeRes = await fetch('/api/settings/write', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ settings: this.dirty }),
+        body: JSON.stringify({ settings: payload }),
       });
-      if (!writeRes.ok) throw new Error('Write failed');
+      if (!writeRes.ok) {
+        let detail = 'Write failed';
+        try { const e = await writeRes.json(); if (e.detail) detail = String(e.detail); } catch {}
+        App.toast(detail.replace(/^invalid_value: /, ''), 'error');
+        throw new Error(detail);
+      }
 
       applyBtn.textContent = 'Restarting...';
       const restartRes = await fetch('/api/settings/restart', { method: 'POST' });
@@ -3623,10 +3757,11 @@ const SettingsTab = {
     try {
       const data = await App.api(`sync/status/${ws.id}`, { method: 'GET' });
 
+      // Honcho v3.x queue/status reports work-unit totals (no per-task-type split).
+      const representationPending = data.pending_work_units ?? '—';
+      const inProgress = data.in_progress_work_units ?? '—';
+      const completed = data.completed_work_units ?? '—';
       const lastSync = data.last_sync || data.last_dream || null;
-      const representationPending = data.representation_tasks_pending ?? data.deriver_pending ?? '—';
-      const summaryPending = data.summary_tasks_pending ?? '—';
-      const dreamPending = data.dream_tasks_pending ?? '—';
 
       const formatPending = (val) => {
         if (val === '—' || val === null || val === undefined) return '<span class="text-muted">—</span>';
@@ -3639,21 +3774,21 @@ const SettingsTab = {
 
       display.innerHTML = `
         <div class="sync-status-grid">
-          <div class="sync-status-item sync-full-width">
+          ${lastSync ? `<div class="sync-status-item sync-full-width">
             <span class="sync-label">Last Sync</span>
-            <span class="sync-value">${lastSync ? App.formatDateTime(lastSync) : '<span class="text-muted">Never</span>'}</span>
-          </div>
+            <span class="sync-value">${App.formatDateTime(lastSync)}</span>
+          </div>` : ''}
           <div class="sync-status-item">
-            <span class="sync-label">Representation</span>
+            <span class="sync-label">Pending</span>
             <span class="sync-value">${formatPending(representationPending)}</span>
           </div>
           <div class="sync-status-item">
-            <span class="sync-label">Summary</span>
-            <span class="sync-value">${formatPending(summaryPending)}</span>
+            <span class="sync-label">In progress</span>
+            <span class="sync-value">${formatPending(inProgress)}</span>
           </div>
           <div class="sync-status-item">
-            <span class="sync-label">Dream</span>
-            <span class="sync-value">${formatPending(dreamPending)}</span>
+            <span class="sync-label">Completed</span>
+            <span class="sync-value">${formatPending(completed)}</span>
           </div>
         </div>
       `;

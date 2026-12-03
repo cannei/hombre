@@ -1,18 +1,43 @@
 services:
   hombre:
-    image: ghcr.io/lovethatbrandx/hombre/hombre:latest
+    build:
+      context: .
+      target: ${HOMBRE_BUILD_TARGET:-runtime}
+      # Set HOMBRE_BUILD_TARGET=runtime-docker in .env or compose.override.yaml
+      # if you enable the Honcho Logs / Restart features.
+    image: hombre:local
+    pull_policy: build
     container_name: hombre
     ports:
-      - "5000:5000"
+      - "${HOMBRE_PORT:-5000}:5000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      - HONCHO_URL=http://host.docker.internal:8000
-      - HONCHO_ENV_PATH=/home/reposed/docker/honcho/.env
-      - HONCHO_COMPOSE_DIR=/home/reposed/docker/honcho
+      - HONCHO_URL=${HONCHO_URL:-http://host.docker.internal:8000}
+      # Uncomment or set in compose.override.yaml when mounting Honcho's .env and compose dir:
+      # - HONCHO_ENV_PATH=/honcho/.env
+      # - HONCHO_COMPOSE_DIR=/honcho
     volumes:
-      - /home/reposed/docker/honcho/.env:/home/reposed/docker/honcho/.env:ro
-      - /home/reposed/docker/honcho:/home/reposed/docker/honcho:ro
+      - hombre-data:/app/data
+      - hombre-logs:/app/logs
+      # Host-specific mounts can go in compose.override.yaml (recommended for Git Sync):
+      # - /path/to/honcho/.env:/honcho/.env:rw
+      # - /path/to/honcho:/honcho:ro
+      # Optional (requires HOMBRE_BUILD_TARGET=runtime-docker): mount Docker socket for live logs & restart.
+      # WARNING: /var/run/docker.sock grants effective root access on the host.
+      # - /var/run/docker.sock:/var/run/docker.sock
+    # Hardening: non-root (uid 65532 in the image), read-only rootfs, no caps.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # If mounting /var/run/docker.sock, set DOCKER_GID to its host GID (`stat -c %g /var/run/docker.sock`).
+    # group_add:
+    #   - "${DOCKER_GID:-999}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -22,3 +47,7 @@ services:
       retries: 3
       start_period: 10s
     restart: unless-stopped
+
+volumes:
+  hombre-data:
+  hombre-logs:

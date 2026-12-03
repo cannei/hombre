@@ -2,8 +2,6 @@
 
 Feature documentation for Hombre — a web-based GUI for the Honcho AI memory server.
 
-Hihi! Let me walk you through everything this dashboard can do. I prepared a comprehensive overview because documentation is an act of love. Everything is going to be okay!
-
 ---
 
 ## Table of Contents
@@ -37,12 +35,16 @@ Hombre provides a single-page application (SPA) dashboard for managing and explo
 | Tab | Purpose |
 |-----|---------|
 | Overview | Workspace summary, health status, workspace management |
-| Peers | Browse peers, view representations and cards |
-| Sessions | Browse sessions, view messages and summaries |
+| Peers | Browse peers, view/edit representations and peer cards |
+| Sessions | Browse sessions, view messages, summaries, and session peer settings |
 | Messages | Browse messages across sessions with filtering |
 | Chat | Natural language queries against peer representations |
-| Conclusions | View and search reasoning/memories by peer |
-| Settings | Configure Honcho server models and providers |
+| Conclusions | View and semantic-search reasoning/memories by peer |
+| Dreams | List dream runs, inspect changes, and trigger dreams or card refreshes |
+| Search | Search messages across a workspace, peer, or session |
+| Configuration | Edit per-workspace, per-peer, and per-session configuration |
+| Settings | Configure Honcho server models, providers, Supabase, and dashboard users |
+| Honcho Logs | Stream live Docker logs from Honcho `api` and `deriver` containers |
 
 ---
 
@@ -94,11 +96,9 @@ Click **Card** on any peer row to expand and view:
 
 ### Peer Cards
 
-Peer cards are structured summaries that Honcho generates from conversations. They include:
-- Personality traits
-- Preferences
-- Communication style
-- Key characteristics
+A card can be empty even when a representation exists. Select **Own card** or **About another peer** to choose the observer/observed relationship. **Edit** replaces the selected card with one entry per line. **Refresh card** schedules Honcho's asynchronous `card_refresh` dream using existing conclusions; it may take time and is not guaranteed to change a card.
+
+The Dreams tab lists dream runs and their recorded changes. An `omni` dream may not update a card; a successful schedule response only means the job was accepted. Configuration exposes workspace/session settings and the peer `observe_me` setting. Search queries Honcho messages by workspace, peer or session; session rows expose peer observation settings.
 
 ---
 
@@ -109,7 +109,7 @@ Peer cards are structured summaries that Honcho generates from conversations. Th
 1. Go to the **Sessions** tab
 2. Click **+ New Session**
 3. Enter a session ID
-4. Click **Confirm`
+4. Click **Confirm**
 
 ### Session Status
 
@@ -225,7 +225,7 @@ Export workspace data to a portable JSON format, or import from that format.
 
 1. Go to the **Overview** tab
 2. Click **Export Workspace**
-3. A JSON file will download containing all peers, sessions, conclusions, and messages
+3. A JSON file downloads with peers, sessions, conclusions and messages returned by Honcho. The export uses one page per list, so large workspaces may be incomplete; verify counts before relying on it as a backup.
 
 #### Export Structure
 
@@ -289,7 +289,10 @@ Settings management requires:
 ### Configuration Sections
 
 #### LLM Provider
-- **OpenAI API Key** — Your API key for the language model
+- OpenAI, Anthropic and Gemini key fields are write-only. They write to the configured Honcho env file, not a separate keyring; leave them blank to retain existing values.
+
+#### Memory & Dreaming
+- Peer-card and dream enable flags, dream types, scheduling thresholds and cooldown settings.
 
 #### Embeddings
 - **Model** — Embedding model name (e.g., `text-embedding-3-small`)
@@ -301,7 +304,7 @@ Settings management requires:
 - Model and transport configuration for background processing
 
 #### Dialectic Levels
-Configure models for each reasoning level (minimal, low, medium, high, max):
+Set shared model, base URL and transport values for all five reasoning levels (minimal, low, medium, high, max). Saving broadcasts each changed value to every level:
 - Model name
 - Base URL override
 - Transport method
@@ -316,14 +319,13 @@ Configure models for each reasoning level (minimal, low, medium, high, max):
 #### Advanced (Read-only)
 - Vector store type
 - Cache settings
-- Database connection
+- Database and cache connection strings are not returned to the browser.
 
 ### Saving Changes
 
-1. Modify settings in the UI
-2. Dirty fields are highlighted with a blue dot
-3. Click **Save Changes** to write to `.env` file
-4. Click **Apply & Restart** to save and restart Honcho containers
+1. Modify settings in the UI.
+2. Dirty sections show an indicator.
+3. **Save & Restart** writes allowed changes and then attempts to recreate the Honcho Compose project. It requires a writable env file, Compose directory and Docker access. The deployment must forward those env variables to Honcho.
 
 ### Backup & Restore
 

@@ -7,13 +7,13 @@ Conclusions and messages CAN be hard-deleted via Honcho:
   DELETE /api/workspaces/{wid}/sessions/{sid}/messages/{mid}
 
 Workspaces and sessions can also be hard-deleted via Honcho.
-
-I sold my soul to Satan for this. Worst trade ever.
 """
 
 import json
 import logging
 import asyncio
+import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -26,8 +26,9 @@ log = logging.getLogger("hombre")
 
 router = APIRouter(prefix="/api/soft-delete", tags=["soft-delete"])
 
-DATA_DIR = Path(__file__).parent.parent / "data"
+DATA_DIR = Path(os.environ.get("HOMBRE_DATA_DIR", "data"))
 DELETED_FILE = DATA_DIR / "deleted.json"
+_deleted_lock = asyncio.Lock()
 
 VALID_TYPES = {"peer", "message", "conclusion"}
 
@@ -100,11 +101,16 @@ def _load_deleted_supabase_all() -> dict:
 
 
 def _save_deleted(data: dict) -> None:
-    """Persist the deleted resources registry to disk."""
+    """Persist the deleted resources registry to disk atomically."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, prefix=".deleted-", suffix=".tmp")
     try:
-        DELETED_FILE.write_text(json.dumps(data, indent=2))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2))
+        os.replace(tmp_path, DELETED_FILE)
     except Exception as e:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
         log.error("Failed to write deleted.json: %s", e)
         raise HTTPException(status_code=500, detail="failed_to_save")
 
@@ -177,22 +183,22 @@ async def soft_delete(req: SoftDeleteRequest):
         return {"status": "deleted", "id": req.id, "type": req.type}
 
     # --- File-based fallback ---
-    # CRITICAL FIX: _load_deleted() and _save_deleted() do synchronous file I/O.
-    data = await asyncio.to_thread(_load_deleted)
-    key = _type_to_key(req.type)
+    async with _deleted_lock:
+        data = await asyncio.to_thread(_load_deleted)
+        key = _type_to_key(req.type)
 
-    # Check for duplicates
-    for entry in data[key]:
-        if entry["id"] == req.id and entry["workspace_id"] == req.workspace_id:
-            return {"status": "already_deleted", "id": req.id}
+        # Check for duplicates
+        for entry in data[key]:
+            if entry["id"] == req.id and entry["workspace_id"] == req.workspace_id:
+                return {"status": "already_deleted", "id": req.id}
 
-    entry = {
-        "id": req.id,
-        "workspace_id": req.workspace_id,
-        "deleted_at": time.time(),
-    }
-    data[key].append(entry)
-    await asyncio.to_thread(_save_deleted, data)
+        entry = {
+            "id": req.id,
+            "workspace_id": req.workspace_id,
+            "deleted_at": time.time(),
+        }
+        data[key].append(entry)
+        await asyncio.to_thread(_save_deleted, data)
 
     log.info("Soft-deleted %s %s in workspace %s", req.type, req.id, req.workspace_id)
     return {"status": "deleted", "id": req.id, "type": req.type}
@@ -273,18 +279,19 @@ async def soft_delete_restore(req: SoftDeleteRestoreRequest):
         return {"status": "restored", "id": req.id, "type": req.type}
 
     # --- File-based fallback ---
-    data = await asyncio.to_thread(_load_deleted)
-    key = _type_to_key(req.type)
+    async with _deleted_lock:
+        data = await asyncio.to_thread(_load_deleted)
+        key = _type_to_key(req.type)
 
-    original_len = len(data[key])
-    data[key] = [
-        entry for entry in data[key]
-        if not (entry["id"] == req.id and entry["workspace_id"] == req.workspace_id)
-    ]
+        original_len = len(data[key])
+        data[key] = [
+            entry for entry in data[key]
+            if not (entry["id"] == req.id and entry["workspace_id"] == req.workspace_id)
+        ]
 
-    if len(data[key]) == original_len:
-        raise HTTPException(status_code=404, detail="not_found")
+        if len(data[key]) == original_len:
+            raise HTTPException(status_code=404, detail="not_found")
 
-    await asyncio.to_thread(_save_deleted, data)
+        await asyncio.to_thread(_save_deleted, data)
     log.info("Restored %s %s in workspace %s", req.type, req.id, req.workspace_id)
     return {"status": "restored", "id": req.id, "type": req.type}

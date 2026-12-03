@@ -1,15 +1,10 @@
 <div align="center">
   <img src="static/hombre_logo.jpg" alt="Hombre" width="400">
-
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg?style=for-the-badge)](LICENSE)
-[![Python 3.12+](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/)
-[![Supabase](https://img.shields.io/badge/Supabase-3FCF8E?style=for-the-badge&logo=supabase&logoColor=white)](https://supabase.com)
-[![OpenCode](https://img.shields.io/badge/~%24_OpenCode-000000?style=for-the-badge&logo=terminal&logoColor=green)](https://opencode.ai)
-[![MiMo](https://img.shields.io/badge/MiMo-FF6B35?style=for-the-badge&logo=huggingface&logoColor=white)](https://huggingface.co/XiaomiMiMo/MiMo-V2.5)
-
 </div>
+
+<p align="center">
+  <strong>Self-hosted web dashboard for the Honcho AI memory server.</strong>
+</p>
 
 <p align="center">
   <img src="static/app_screenshot.png" alt="Hombre Dashboard" width="800">
@@ -17,114 +12,75 @@
 
 ## Why This Exists
 
-Honcho is open source. You can run the server yourself. But the dashboard, the thing you actually interact with, is only available on their hosted platform. Self-host the server and you get an API endpoint and nothing else.
+Honcho is open source and self-hostable, but its official dashboard is only available on the hosted platform. Self-host the server and you get an API endpoint without a UI.
 
-Hombre gives you a full web UI for workspaces, peers, sessions, chat, and configuration. Everything runs locally on your machine.
-
-Built entirely with AI coding tools ([OpenCode](https://opencode.ai) + [MiMo](https://huggingface.co/XiaomiMiMo/MiMo-V2.5)). No shame about it.
-
-## Recent Updates
-
-This project is actively maintained. Here's what's landed recently.
-
-### 2026.8.21 — Community Contributions: Workspace Fix + Configurable Container Names
-
-Two community PRs that make Hombre more robust and portable.
-
-- **[PR #2](https://github.com/lovethatbrandx/hombre/pull/2)** — Fixed workspace creation failing with 405 Method Not Allowed. Honcho changed their backend endpoint; the frontend now sends requests to `workspaces` instead of `workspaces/create`. Thanks **[steve-bate](https://github.com/steve-bate)**!
-- **[PR #3](https://github.com/lovethatbrandx/hombre/pull/3)** — Made Honcho log viewer container names configurable via environment variables (`HONCHO_API_CONTAINER` and `HONCHO_DERIVER_CONTAINER`). Default values preserve existing Docker Compose behavior, but you can now customize them for platforms like Coolify that append deployment identifiers to container names. Thanks **[leandrosampaio](https://github.com/leandrosampaio)**!
-
-### 2026.8.14 — License Change: MIT → AGPL-3.0
-
-Switched from MIT to AGPL-3.0 to align with the Honcho and broader open-source community. This ensures derivative works remain open source, which is important for self-hosted tools like this.
-
-- **LICENSE** — replaced MIT with full AGPL-3.0 text
-- **README** — updated badge and license section
-
-### 2026.8.8 — Live Log Viewer
-
-Added real-time streaming logs from your Honcho server directly in the dashboard. No more SSH-ing into a container just to tail logs.
-
-- **Backend**: SSE endpoint at `/api/honcho/logs/{container}` streams logs from any Honcho Docker container
-- **Frontend**: "System → Honcho Logs" section in the sidebar with container selection and configurable tail lines
-- **Streaming**: Server-Sent Events for real-time output — logs appear as they happen
-
-### 2026.8.3 — Fix: Chat Streaming Route Precedence
-
-Fixed the chat UI showing `(No response)` even though Honcho successfully returned a streamed response. The generic workspace proxy was catching chat requests before the dedicated streaming route could handle them.
-
-- **[PR #1](https://github.com/lovethatbrandx/hombre/pull/1)** — Fixed route ordering so SSE chat responses stream correctly instead of being returned as JSON. Thanks **[golewm](https://github.com/golewm)**!
-
-### What's Next
-
-- More updates as they ship. If you're reading this and it's still just the one entry... well, check back soon.
+Hombre gives you a local web interface for workspaces, peers, sessions, messages, chat, dreams, and configuration.
 
 ## Features
 
-- **Sync Indicator** — sidebar shows real-time connection status (Connected/Offline), sync progress (pending/done/total) with a progress bar, colorblind-friendly icons, and "Updated Xs ago" timestamp
-- **Manual Sync** — "Sync Now" button triggers Honcho's `schedule_dream` for the active workspace
-- **Sync Stats** — shows work unit progress from Honcho's queue/status endpoint
 - **Overview** — workspace stats, peer/session/conclusion counts at a glance
-- **Peers** — list participants, view representations and peer cards, compare peers side-by-side
-- **Sessions** — list conversations, view messages and summaries
-- **Chat** — ask questions about a peer using natural language with streaming responses and typing indicator; adjustable reasoning depth
-- **Conclusions** — browse and semantic search reasoning/memory with pagination and type filtering
+- **Sync Indicator & Manual Sync** — sidebar shows connection status (Connected/Offline), sync progress (pending/done/total), colorblind-friendly icons, "Updated Xs ago" timestamp, and a "Sync Now" trigger for `schedule_dream`
+- **Peers** — view representations and peer cards, select an observed peer, edit cards, and request a card refresh
+- **Sessions** — view messages, summaries, and session peer observation settings
 - **Messages** — browse messages across all sessions with pagination
-- **Settings** — configure LLM providers, embedding models, dialectic levels, Supabase, and more
-- **LLM Model Simplification** — one model selector instead of configuring 5 dialectic levels individually (broadcasts to all levels on save)
-- **Credential Management** — manage dashboard credentials (username, password, role) from the Settings page under "Dashboard Access"
-- **Supabase Settings** — dedicated section in Settings for configuring Supabase (URL, keys) directly from the UI
-- **Workspace Merge** — merge two workspaces with conflict detection and resolution
+- **Chat** — query a peer's representation in natural language with SSE streaming, typing indicator, and adjustable reasoning depth
+- **Conclusions** — browse and semantic-search reasoning/memory with pagination and type filtering
+- **Dreams** — list consolidation runs, inspect created/removed changes and card diffs, and schedule `omni` or `card_refresh` runs
+- **Search** — search messages by workspace, peer, or session
+- **Configuration** — edit workspace, session, and peer configuration
+- **Settings** — configure LLM providers, embedding models, dialectic levels (broadcast to all 5 levels on save), Supabase, and dashboard users
+- **Honcho Logs** — stream live logs from Honcho containers via SSE (requires the optional `runtime-docker` build target)
 
-### Additional Features
+### Operational & Security Features
 
-- **Trash for Conclusions** — deleted conclusions go to trash, can be restored or permanently deleted
-- **Soft Delete** — delete peers and messages locally (Honcho doesn't support native delete)
-- **Export/Import** — export workspace data to portable JSON, import with conflict resolution
-- **Notifications** — real-time notification bell for workspace events and new conclusions
-- **Security** — role-based access control (admin/editor/viewer), rate limiting, audit logging
-- **Typing Indicator** — animated dots while the model is thinking
-- **Honcho Logs** — view real-time streaming logs from your Honcho server directly in the dashboard (System → Honcho Logs)
-- **Pagination** — load-more pattern for conclusions and messages
-- **Colorblind-Friendly UI** — blue for synced, orange for syncing; icons alongside colors for non-color-dependent state
-- **Browser Caching Fix** — all GET requests use `cache: 'no-store'` to prevent stale data
-- **Fire-and-Forget Audit Logging** — Supabase audit writes no longer block user-facing responses
-- **Supabase Integration** — optional Supabase support for auth, database storage, and real-time features
-- **Event Loop Protection** — all synchronous I/O wrapped in `asyncio.to_thread()` to prevent event loop blocking
+- **Trash for Conclusions** — deleted conclusions move to local trash and can be restored or permanently deleted
+- **Soft Delete** — hide peers and messages locally (Honcho has no native peer delete endpoint)
+- **Export / Import / Merge** — full-pagination JSON export, conflict-aware import, and workspace merge
+- **Security** — RBAC (`admin`/`editor`/`viewer`), per-rule rate limiting, access logging, audit logging, and security headers
+- **Supabase Integration (Optional)** — email/password login, magic links, JWT RBAC, and database-backed soft-deletes/audit logs
+- **Non-Blocking I/O** — filesystem and Supabase calls run in `asyncio.to_thread()` or fire-and-forget tasks
 
-## Prerequisites
+## Quick Start
 
-You need a running Honcho server. This dashboard is a frontend for it, it doesn't include the server itself.
+### Prerequisites
+
+You need a running Honcho server. Hombre is a frontend/proxy for it and does not include Honcho itself.
 
 - Honcho server running on `localhost:8000` (configurable via `HONCHO_URL`)
 - See [honcho.dev](https://honcho.dev) for server setup instructions
 
-## Quick Start
+### Option 1: Docker Compose (Recommended)
 
-There are two ways to run Hombre: **from source** (good for development) and **Docker** (preferred for production). Both work perfectly fine — pick whichever fits your workflow.
+The included `docker-compose.yml` builds a hardened, non-root (`65532:65532`) Python 3.15 image locally (`image: hombre:local`, `pull_policy: build` — no public registry required). It works with standard `docker compose` as well as GitOps tools like Arcane Git Sync (using `.env` and `compose.override.yaml` for host overrides).
 
-### Option 1: Run from Source (Development)
+```bash
+docker compose up -d
+```
 
-Best for: active development, testing changes quickly, or running alongside Honcho on the same machine without Docker overhead.
+Dashboard runs at `http://localhost:5000` (override with `HOMBRE_PORT=5050` if port 5000 is already in use).
+
+The default `runtime` target omits the Docker CLI and Compose binaries (eliminating `CVE-2026-78661` from `docker-compose`). If you need live container logs or Compose restarts from the UI, set `HOMBRE_BUILD_TARGET=runtime-docker` and mount `/var/run/docker.sock` (note: socket access grants effective host-root control). See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) and [docs/updating.md](docs/updating.md).
+
+### Option 2: Run from Source (Development)
 
 Requires Python 3.12+.
 
 ```bash
-git clone https://github.com/lovethatbrandx/hombre.git
+git clone https://github.com/cannei/hombre.git
 cd hombre
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Set the required environment variables:
+Optional environment variables for the Settings tab:
 
 ```bash
 export HONCHO_ENV_PATH=/path/to/honcho/.env
 export HONCHO_COMPOSE_DIR=/path/to/honcho
 ```
 
-Then run with live reload (auto-restarts on code changes):
+Start with live reload:
 
 ```bash
 python3 -m uvicorn app:app --host 0.0.0.0 --port 5000 --reload
@@ -133,156 +89,86 @@ python3 -m uvicorn app:app --host 0.0.0.0 --port 5000 --reload
 Or without auto-reload:
 
 ```bash
-python app.py
-```
-
-Dashboard runs at `http://localhost:5000`.
-
-### Option 2: Docker (Production Preferred)
-
-Best for: production deployments, consistent environments, zero dependency conflicts, and easy updates.
-
-Your deployment folder contains only deployment files (`docker-compose.yml`, `.env`, `.env.example`, `.gitignore`, and `LICENSE`). No source code lives there.
-
-The Docker image is built from the development repo and pushed to `ghcr.io/lovethatbrandx/hombre/hombre:latest`.
-
-**Why Docker is preferred for production:**
-- **Container isolation** — won't conflict with other Python versions or system packages
-- **Easy deployment** — just `docker compose up -d`, done
-- **Health checks** — automatic liveness checks with auto-restart on failure
-- **Volume mounts** — Honcho config and backups persist across container rebuilds
-- **Consistent updates** — `docker compose pull && docker compose up -d` to update
-
-Edit the environment variables in your `.env` file to match your setup:
-
-```yaml
-services:
-  hombre:
-    image: ghcr.io/lovethatbrandx/hombre/hombre:latest
-    container_name: hombre
-    ports:
-      - "5000:5000"
-    environment:
-      - HONCHO_URL=http://host.docker.internal:8000
-      - HONCHO_ENV_PATH=/path/to/honcho/.env    # <-- change this
-      - HONCHO_COMPOSE_DIR=/path/to/honcho      # <-- and this
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/api/health')"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-    restart: unless-stopped
-```
-
-Then run:
-
-```bash
-cd your/deploy/folder/
-docker compose up -d
-```
-
-To update:
-
-```bash
-cd your/deploy/folder/
-docker compose pull
-docker compose up -d
+python3 app.py
 ```
 
 ### Which Should I Pick?
 
 | Scenario | Recommendation |
 |----------|----------------|
-| Developing Hombre itself | **Run from source** — use `--reload` for instant feedback |
-| Running Hombre + Honcho on one machine | **Run from source** — less overhead, both share the same host |
-| Production / daily driver | **Docker** — set it and forget it, auto-restarts if it crashes |
-| Quick test without installing Python deps | **Docker** — no venv, no pip, just `docker compose up -d` |
-| CI/CD or automated deployments | **Docker** — reproducible, no manual setup steps |
-
-## Architecture
-
-```
-┌─────────────┐     HTTP/REST      ┌──────────────┐
-│   Browser   │ ────────────────── │  Hombre API  │
-│  (Vanilla   │    /api/* proxy    │  (FastAPI)   │
-│   JS SPA)   │ ◄──────────────── │  Port 5000   │
-└─────────────┘                    └──────┬───────┘
-                                          │
-                                   HTTP   │  /v3/* proxy
-                                          │
-                                   ┌──────▼───────┐
-                                   │ Honcho Server│
-                                   │  Port 8000   │
-                                   └──────────────┘
-
-Optional:
-  Hombre ──► Supabase (auth, storage, audit logs)
-```
-
-- **Frontend**: Single-page app in vanilla HTML/CSS/JS (no build tools, no frameworks). Tabs load content dynamically into `#main-content`.
-- **Backend**: Python FastAPI app that proxies requests to Honcho's `/v3/` API and adds features Honcho doesn't provide (soft delete, export/import, sync status, audit logging).
-- **Data flow**: Browser → Hombre `/api/*` → Honcho `/v3/*`. Hombre adds authentication, rate limiting, RBAC, and supplementary endpoints.
+| Production / daily driver | **Docker Compose** (`runtime` target, non-root, read-only rootfs) |
+| Arcane Git Sync / GitOps | **Docker Compose** with `.env` + `compose.override.yaml` |
+| Developing Hombre itself | **Run from source** (`--reload` for instant feedback) |
+| Quick standalone container test | `docker build --pull -t hombre:local .` |
 
 ## Configuration
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `HONCHO_URL` | No | `http://localhost:8000` | Honcho server URL |
+| `HONCHO_API_PREFIX` | No | `/v3` | Honcho API version prefix |
 | `HONCHO_API_KEY` | No | *(empty)* | API key for Honcho server authentication |
-| `HONCHO_ENV_PATH` | No | *(empty)* | Path to Honcho `.env` file (for settings tab) |
+| `HONCHO_ENV_PATH` | No | *(empty)* | Path to Honcho `.env` file (for Settings tab) |
 | `HONCHO_COMPOSE_DIR` | No | *(empty)* | Docker Compose working directory for Honcho server |
+| `HONCHO_API_CONTAINER` | No | `honcho-api-1` | Honcho API container name for log viewer |
+| `HONCHO_DERIVER_CONTAINER` | No | `honcho-deriver-1` | Honcho deriver container name for log viewer |
+| `HONCHO_EXTRA_DREAM_TYPES` | No | *(empty)* | Comma-separated extra dream types allowed in `DREAM_ENABLED_TYPES` |
 | `DASHBOARD_USER` | No | *(empty)* | HTTP Basic Auth username (empty = no auth) |
 | `DASHBOARD_PASSWORD` | No | *(empty)* | HTTP Basic Auth password (empty = no auth) |
 | `DASHBOARD_ROLE` | No | `admin` | Role for single-user mode: `admin`, `editor`, or `viewer` |
 | `DASHBOARD_USERS` | No | *(empty)* | Multi-user config: `user1:pass1:admin,user2:pass2:viewer` |
+| `HOMBRE_ENV_PATH` | No | `.env` | Path to Hombre's own `.env` file |
+| `HOMBRE_DATA_DIR` | No | `data` | Directory for soft-deletes and conclusion trash |
+| `HOMBRE_BACKUP_DIR` | No | `/app/data/backups` | Directory for `.env` backups |
 | `HOMBRE_LOG_DIR` | No | `logs` | Directory for access and audit logs |
 | `SUPABASE_URL` | No | *(empty)* | Supabase project URL (enables Supabase integration) |
 | `SUPABASE_KEY` | No | *(empty)* | Supabase anon/public key |
 | `SUPABASE_SERVICE_KEY` | No | *(empty)* | Supabase service role key (for admin operations) |
 
-> **Note:** `HONCHO_ENV_PATH` and `HONCHO_COMPOSE_DIR` are optional. The app starts without them, but the Settings tab won't work until they're set.
+> **Note:** `HONCHO_ENV_PATH` and `HONCHO_COMPOSE_DIR` are optional. The app starts without them, and the Honcho Settings sections enable once configured.
 
-## Settings Tab
+### Settings Tab
 
-The settings tab reads and writes the Honcho `.env` configuration file. Changes require a restart to take effect. When running in Docker, "Apply & Restart" handles this automatically.
+1. Settings are read from the `.env` file at `HONCHO_ENV_PATH` (provider keys and DB/cache URIs are never returned to the browser).
+2. Edits are tracked client-side with dirty indicators.
+3. **Save & Restart** validates values, backs up `.env` to `HOMBRE_BACKUP_DIR`, writes allowed keys, and runs `docker compose up -d --force-recreate` in `HONCHO_COMPOSE_DIR` (when `runtime-docker` and Docker socket are available).
+4. **Supabase** and **Dashboard Access** settings are persisted to `HOMBRE_ENV_PATH`.
 
-### Configurable Sections
+## Security
 
-- **LLM Provider** — API key
-- **Embeddings** — model, base URL, transport, vector dimensions
-- **Deriver** — background worker model config
-- **LLM Model (Dialectic)** — single model selector that broadcasts to all 5 dialectic levels (minimal/low/medium/high/max)
-- **Summary** — summary generation model config
-- **Dream** — deduction and induction model configs
-- **Advanced** — vector store, cache, database connection settings
-- **Supabase** — Supabase URL, anon key, and service key (Hombre's own config)
-- **Dashboard Access** — manage dashboard credentials (username, password, role) directly from the UI without editing env vars
+- **Basic Auth** — Set `DASHBOARD_USER`/`DASHBOARD_PASSWORD` or `DASHBOARD_USERS`. Without auth configured, Hombre runs in open-access mode with a startup warning.
+- **Supabase Auth** — Set `SUPABASE_URL`, `SUPABASE_KEY`, and `SUPABASE_SERVICE_KEY` for email/password login, magic links, and JWT RBAC.
+- **Role-Based Access** — `admin` (full access), `editor` (create/edit/read), `viewer` (read/export), enforced across both Basic Auth and Supabase JWTs.
+- **Rate Limiting** — Per-rule in-memory sliding window returning HTTP `429` with `Retry-After` (`/api/settings/` 30/min, `/api/workspaces/` 120/min, `/api/workspaces/{wid}/peers/{pid}/chat` 5/min, default 60/min).
+- **Logging** — API requests logged to `logs/access.log` (5 MB rotation); settings/sync events logged to `logs/audit.log` (plus Supabase when configured).
+- **Hardening** — Path traversal validation, `WRITABLE_KEYS` allowlist, CSP/HSTS/nosniff/DENY headers, and non-root read-only container support.
 
-### How It Works
+## Architecture & API Endpoints
 
-1. Settings are read from the `.env` file at `HONCHO_ENV_PATH`
-2. Edits are tracked client-side (dirty state with orange dot indicators)
-3. "Save Changes" writes to `.env` (creates `.env.bak` backup)
-4. "Apply & Restart" writes to `.env` and runs `docker compose up -d --force-recreate` (Docker mode only; manual restart needed for source installs)
-5. "Restore Backup" reverts to the previous `.env.bak`
-
-## API Endpoints
+```
+┌─────────────┐     HTTP/REST      ┌──────────────┐     HTTP      ┌───────────────┐
+│   Browser   │ ────────────────── │  Hombre API  │ ───────────── │ Honcho Server │
+│  (Vanilla   │    /api/* proxy    │  (FastAPI)   │   /v3/*       │   Port 8000   │
+│   JS SPA)   │ ◄───────────────── │  Port 5000   │ ◄──────────── │               │
+└─────────────┘                    └──────┬───────┘               └───────────────┘
+                                          │
+                                          ▼ (optional)
+                                   Supabase (auth, storage, audit logs)
+```
 
 ### Hombre-Specific Endpoints (not proxied to Honcho)
 
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/api/health` | Health check (no Honcho dependency) |
-| `GET` | `/api/auth/status` | Check if Supabase auth is configured |
-| `POST` | `/api/auth/login` | Login with email/password |
-| `POST` | `/api/auth/magic-link` | Send magic link |
+| `GET` | `/api/auth/status` | Check auth configuration and current user |
+| `POST` | `/api/auth/login` | Login with Supabase email/password |
+| `POST` | `/api/auth/magic-link` | Send Supabase magic link |
 | `POST` | `/api/auth/logout` | Logout current user |
 | `POST` | `/api/sync/trigger` | Manual sync — triggers Honcho's `schedule_dream` |
 | `GET` | `/api/sync/status/{wid}` | Queue status for a workspace |
 | `GET` | `/api/settings/read` | Read Honcho `.env` settings |
-| `POST` | `/api/settings/write` | Write settings to `.env` |
+| `POST` | `/api/settings/write` | Write settings to Honcho `.env` |
 | `GET` | `/api/settings/supabase` | Read Supabase config |
 | `POST` | `/api/settings/supabase` | Write Supabase config |
 | `GET` | `/api/settings/users` | List dashboard users |
@@ -295,39 +181,26 @@ The settings tab reads and writes the Honcho `.env` configuration file. Changes 
 | `POST` | `/api/soft-delete/check` | Check if resources are soft-deleted |
 | `GET` | `/api/soft-delete/list` | List soft-deleted resources |
 | `POST` | `/api/soft-delete/restore` | Restore a soft-deleted resource |
-| `POST` | `/api/export/workspace/{wid}` | Export entire workspace |
+| `POST` | `/api/export/workspace/{wid}` | Export entire workspace (paginated) |
 | `POST` | `/api/export/peer/{wid}/{pid}` | Export single peer |
 | `POST` | `/api/export/conclusions/{wid}` | Export all conclusions |
 | `POST` | `/api/export/import/workspace` | Upload JSON for import preview |
 | `POST` | `/api/export/import/confirm` | Confirm import with conflict resolution |
 | `POST` | `/api/workspaces/merge/preview` | Preview merge conflicts |
 | `POST` | `/api/workspaces/merge` | Execute workspace merge |
-| `DELETE` | `/api/workspaces/{wid}/conclusions/{cid}` | Move conclusion to trash |
+| `DELETE` | `/api/workspaces/{wid}/conclusions/{cid}` | Move conclusion to trash and delete from Honcho |
 | `DELETE` | `/api/workspaces/{wid}/sessions/{sid}/messages/{mid}` | Delete message from Honcho |
 | `GET` | `/api/trash/conclusions` | List trashed conclusions |
 | `POST` | `/api/trash/conclusions/{cid}/restore` | Restore trashed conclusion |
 | `DELETE` | `/api/trash/conclusions/{cid}` | Permanently delete from trash |
+| `GET` | `/api/honcho/capabilities` | Introspect Honcho `/openapi.json` capabilities |
+| `GET` | `/api/honcho/containers` | List Honcho Docker containers and status |
+| `GET` | `/api/honcho/logs/{container}` | Stream live Honcho container logs via SSE |
+| `POST` | `/api/workspaces/{wid}/sessions/list/all` | Fetch ALL sessions (paginated) |
 | `POST` | `/api/workspaces/{wid}/conclusions/list/all` | Fetch ALL conclusions (paginated) |
 | `POST` | `/api/workspaces/{wid}/sessions/{sid}/messages/list/all` | Fetch ALL messages (paginated) |
-| `GET` | `/api/notifications` | Get active notifications |
-| `POST` | `/api/notifications/dismiss` | Dismiss a notification |
 
-### Proxied Endpoints
-
-All other `GET`/`POST`/`PUT`/`DELETE` requests to `/api/{path}` are proxied to Honcho's `/v3/{path}`.
-
-## Security
-
-- **Basic Auth** — Set `DASHBOARD_USER` and `DASHBOARD_PASSWORD` to enable HTTP Basic Auth. Without these, the dashboard is unauthenticated. Credentials can also be managed from the Settings page under "Dashboard Access".
-- **Supabase Auth** — Set `SUPABASE_URL`, `SUPABASE_KEY`, and `SUPABASE_SERVICE_KEY` to enable Supabase authentication with email/password and magic links. Falls back to Basic Auth when not configured.
-- **Role-Based Access** — Three roles: `admin` (full access), `editor` (create/edit/read), `viewer` (read-only). Configure via `DASHBOARD_ROLE` or `DASHBOARD_USERS`.
-- **Rate Limiting** — In-memory sliding window rate limiter. Returns 429 with Retry-After header. `/api/settings/` and `/api/workspaces/` endpoints support up to 30 requests/minute.
-- **Audit Logging** — All settings changes logged to `logs/audit.log` with username and changed keys. Supabase writes are fire-and-forget (non-blocking).
-- **Request Logging** — All API requests logged to `logs/access.log` with timing and user info.
-- **Bind address** — Binds to `0.0.0.0:5000` (all interfaces). Use a firewall or reverse proxy for production.
-- **API key exposure** — The LLM API key is visible in the settings tab. Make sure the dashboard isn't publicly accessible.
-- **Path traversal** — Proxy validates and URL-decodes paths before forwarding.
-- **Security headers** — CSP, HSTS, X-Content-Type-Options, X-Frame-Options, X-XSS-Protection.
+All other `GET`/`POST`/`PUT`/`DELETE` requests to `/api/{path}` are proxied to Honcho's `HONCHO_API_PREFIX/{path}` (default `/v3/{path}`). Full details in [docs/API.md](docs/API.md).
 
 ## Project Structure
 
@@ -336,35 +209,66 @@ hombre/
 ├── app.py                      # FastAPI backend (auth, proxy, routes, pagination)
 ├── routes/
 │   ├── __init__.py
-│   ├── security.py             # Security middleware (RBAC, rate limiting, logging)
+│   ├── honcho.py               # Shared Honcho client, prefixing, pagination, path validation
+│   ├── security.py             # Security middleware (RBAC, rate limiting, logging, auth router)
 │   ├── settings.py             # Settings API (read/write .env, restart, sync trigger/status)
 │   ├── deletes.py              # Soft-delete registry (Supabase or JSON file storage)
-│   ├── notifications.py        # Notification system (Supabase or JSON file storage)
 │   ├── export.py               # Export/Import API, workspace merge, trash endpoints
 │   └── supabase.py             # Supabase client initialization (optional integration)
 ├── static/
 │   ├── index.html              # SPA shell with sidebar nav and sync indicator
 │   ├── style.css               # Dark theme CSS (colorblind-friendly sync states)
-│   ├── app.js                  # Frontend logic (tabs, sync indicator, modal, notifications)
+│   ├── app.js                  # Core frontend and original tabs
+│   ├── features.js             # Dreams, search, configuration, session peers
 │   ├── icon.svg                # App icon
 │   ├── hombre_logo.jpg         # Sidebar logo
 │   └── app_screenshot.png      # Screenshot for README
+├── schema/
+│   └── supabase.sql            # Supabase tables and RLS policies
+├── tests/
+│   ├── test_smoke.py           # Smoke, query forwarding, sync, and settings tests
+│   ├── test_security.py        # Middleware order, RBAC, rate limiting, and auth tests
+│   ├── test_routes.py          # User mgmt, soft-delete, trash, export/import tests
+│   └── test_honcho_contract.py # Honcho OpenAPI contract registry & live verifier
 ├── docs/
 │   ├── API.md                  # Complete API reference
 │   ├── FEATURES.md             # Feature documentation
-│   └── DEPLOYMENT.md           # Deployment guide
-├── data/                       # Auto-created at runtime
-│   ├── deleted.json            # Soft-deleted resource IDs
-│   ├── notifications.json      # Recent notifications
-│   └── trash/                  # Trashed conclusions
-│       └── conclusions.json
-├── logs/                       # Auto-created at runtime
-│   ├── access.log              # Request logs
-│   └── audit.log               # Settings change logs
+│   ├── DEPLOYMENT.md           # Deployment guide
+│   └── updating.md             # Hardened image, CVEs, and update process
+├── .github/
+│   ├── dependabot.yml
+│   └── workflows/image.yml
+├── .dockerignore
 ├── requirements.txt
 ├── Dockerfile
 └── docker-compose.yml
 ```
+
+## Recent Updates
+
+### 2026.12.02 — Security Hardening, Forward-Compatibility & Local Compose
+
+- **Auth & RBAC fixes** — Corrected middleware stack ordering so security headers and access logging wrap every response (including `401`/`403`/`429`), enforced RBAC on Supabase JWTs alongside Basic Auth, and implemented `/api/auth/login`, `/api/auth/magic-link`, `/api/auth/logout`, and `/api/auth/status` Bearer resolution.
+- **Rate limiting & settings** — Fixed per-rule rate-limit bucket keys and `/api/workspaces/{wid}/peers/{pid}/chat` matching, preserved passwords in `POST /api/settings/users` (writing to `HOMBRE_ENV_PATH`), and sanitized regex replacements in `write_env_file`.
+- **Honcho forward-compatibility** — Added `HONCHO_API_PREFIX` (default `/v3`), `GET /api/honcho/capabilities`, full pagination in export/merge, non-N+1 import, and `tests/test_honcho_contract.py`.
+- **Hardened image & Compose** — Default `runtime` target excludes `docker` and `docker-compose` (0 HIGH/CRITICAL Trivy findings); optional `runtime-docker` target available when needed. `docker-compose.yml` builds `hombre:local` directly from source (`pull_policy: build`) and supports Arcane Git Sync.
+
+### 2026.8.21 — Community Contributions: Workspace Fix + Configurable Container Names
+
+- **[PR #2](https://github.com/lovethatbrandx/hombre/pull/2)** — Fixed workspace creation failing with 405 Method Not Allowed. Thanks **[steve-bate](https://github.com/steve-bate)**!
+- **[PR #3](https://github.com/lovethatbrandx/hombre/pull/3)** — Made Honcho log viewer container names configurable (`HONCHO_API_CONTAINER`, `HONCHO_DERIVER_CONTAINER`). Thanks **[leandrosampaio](https://github.com/leandrosampaio)**!
+
+### 2026.8.14 — License Change: MIT → AGPL-3.0
+
+- Switched from MIT to AGPL-3.0 to align with Honcho and ensure derivative works remain open source.
+
+### 2026.8.8 — Live Log Viewer
+
+- Added SSE log streaming at `/api/honcho/logs/{container}` and the **System → Honcho Logs** view.
+
+### 2026.8.3 — Fix: Chat Streaming Route Precedence
+
+- **[PR #1](https://github.com/lovethatbrandx/hombre/pull/1)** — Fixed route ordering so SSE chat responses stream correctly. Thanks **[golewm](https://github.com/golewm)**!
 
 ## License
 

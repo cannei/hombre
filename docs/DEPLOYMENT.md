@@ -2,8 +2,6 @@
 
 Deployment guide for Hombre — a web-based GUI for the Honcho AI memory server.
 
-Just wanted to remind you that following these steps carefully will save you debugging time later. I prepared this guide with love. Everything is going to be okay!
-
 ---
 
 ## Table of Contents
@@ -47,11 +45,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-**Dependencies:**
-
-- `fastapi==0.138.0` — Web framework
-- `uvicorn[standard]==0.49.0` — ASGI server
-- `httpx==0.28.1` — Async HTTP client (for Honcho proxy)
+The authoritative pinned dependency versions are in [`requirements.txt`](../requirements.txt).
 
 ### 4. Set Environment Variables
 
@@ -86,12 +80,14 @@ Navigate to `http://localhost:5000` in your browser.
 
 ```bash
 # Python
-python3 -m py_compile app.py
-python3 -m py_compile routes/settings.py
-python3 -m py_compile routes/export.py
+python3 -m py_compile app.py routes/*.py
 
 # JavaScript
 node --check static/app.js
+node --check static/features.js
+
+# Unit tests
+python3 -m unittest discover -s tests -v
 ```
 
 ---
@@ -100,22 +96,15 @@ node --check static/app.js
 
 ### 1. Build the Docker Image
 
+Hombre builds locally from source (`image: hombre:local` with `pull_policy: build`); no public container registry is required.
+
 ```bash
-docker compose build
+docker compose build --pull
 ```
 
 ### 2. Configure Environment Variables
 
-Edit `docker-compose.yml` or create a `.env` file:
-
-```env
-HONCHO_URL=http://honcho:8000
-HONCHO_API_KEY=
-HONCHO_ENV_PATH=/config/.env
-HONCHO_COMPOSE_DIR=/compose
-DASHBOARD_USER=admin
-DASHBOARD_PASSWORD=secret
-```
+Copy `.env.example` to `.env` (optional—Compose will still start without it) and set your credentials, `HONCHO_URL`, `HOMBRE_PORT`, or `HOMBRE_BUILD_TARGET` (`runtime` by default, or `runtime-docker` if you enable log viewing/restarts). For host-specific volume mounts (such as Honcho's `.env` or `/var/run/docker.sock`), prefer adding a `compose.override.yaml` so `docker-compose.yml` stays clean across updates.
 
 ### 3. Start the Services
 
@@ -129,37 +118,19 @@ docker compose up -d
 curl http://localhost:5000/api/health
 ```
 
-### Docker Compose Reference
+### Optional: Managing with Arcane (Git Sync)
 
-```yaml
-services:
-  dashboard:
-    build: .
-    ports:
-      - "5000:5000"
-    environment:
-      - HONCHO_URL=http://honcho:8000
-      - HONCHO_API_KEY=${HONCHO_API_KEY}
-      - DASHBOARD_USER=${DASHBOARD_USER}
-      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD}
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5000/api/health"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-```
+If you use [Arcane](https://getarcane.app) to manage Docker stacks, `docker-compose.yml` works out of the box with **Git Sync** (Pull):
 
-### Dockerfile
+1. Add the repository under **Git Syncs → Git Repositories** and create a **From Git Repo** project pointing at `docker-compose.yml`.
+2. Because Git Sync treats `docker-compose.yml` as read-only, put your environment variables (`HONCHO_URL`, `DASHBOARD_USER`, `DASHBOARD_PASSWORD`, `HOMBRE_BUILD_TARGET=runtime-docker`, etc.) in Arcane's project `.env` editor, and put any host-specific volume mounts in `compose.override.yaml`.
+3. `pull_policy: build` ensures Arcane rebuilds `hombre:local` from the synced repository rather than trying to pull from a public registry.
 
-```dockerfile
-FROM python:3.12-slim
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY . .
-EXPOSE 5000
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "5000"]
-```
+### Image and Compose limitations
+
+The current [Dockerfile](../Dockerfile) uses Docker Hardened Python 3.15, a separate build stage and a non-root (`65532:65532`) runtime. Its unit tests run during the build. The default `runtime` target omits the Docker CLI/Compose binaries (keeping it free of `CVE-2026-78661`); set `HOMBRE_BUILD_TARGET=runtime-docker` (or build `--target runtime-docker`) if you need live Honcho container logs or Compose restarts. The runtime does not provide a shell or `curl`; the included Compose healthcheck uses Python instead.
+
+The included `docker-compose.yml` builds `hombre:local` directly from this repository. Mounting `/var/run/docker.sock` grants the container effective host-root control; omit it if restart and log viewing are not needed. Ensure the dashboard is authenticated and network-restricted. See [updating.md](updating.md) for scan findings and the update process.
 
 ---
 
@@ -174,11 +145,24 @@ None — Hombre will start with minimal functionality.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HONCHO_URL` | `http://localhost:8000` | Honcho server URL. Use `http://honcho:8000` in Docker. |
+| `HONCHO_API_PREFIX` | `/v3` | Honcho API version prefix. |
 | `HONCHO_API_KEY` | `""` | API key for Honcho authentication. Set if your Honcho server requires it. |
 | `HONCHO_ENV_PATH` | `""` | Path to Honcho's `.env` file. Enables the Settings tab for configuration management. |
 | `HONCHO_COMPOSE_DIR` | `""` | Path to the Docker Compose directory for the Honcho server. Enables the Restart button. |
+| `HONCHO_API_CONTAINER` | `honcho-api-1` | Honcho API container name for the log viewer. |
+| `HONCHO_DERIVER_CONTAINER` | `honcho-deriver-1` | Honcho deriver container name for the log viewer. |
+| `HONCHO_EXTRA_DREAM_TYPES` | `""` | Comma-separated extra dream types allowed in `DREAM_ENABLED_TYPES`. |
 | `DASHBOARD_USER` | `""` | Username for Basic Authentication. Empty = no auth (startup warning logged). |
 | `DASHBOARD_PASSWORD` | `""` | Password for Basic Authentication. Empty = no auth (startup warning logged). |
+| `DASHBOARD_ROLE` | `admin` | Role for single-user Basic Auth (`admin`, `editor`, `viewer`). |
+| `DASHBOARD_USERS` | `""` | Multi-user config (`user1:pass1:admin,user2:pass2:viewer`). |
+| `HOMBRE_ENV_PATH` | `.env` | Path to Hombre's own `.env` file (Supabase & dashboard user persistence). |
+| `HOMBRE_DATA_DIR` | `data` | Directory for soft-deletes and conclusion trash. |
+| `HOMBRE_BACKUP_DIR` | `/app/data/backups` | Directory for `.env` backups. |
+| `HOMBRE_LOG_DIR` | `logs` | Directory for `access.log` and `audit.log`. |
+| `SUPABASE_URL` | `""` | Supabase project URL (optional). |
+| `SUPABASE_KEY` | `""` | Supabase anon/public key (optional). |
+| `SUPABASE_SERVICE_KEY` | `""` | Supabase service role key (optional). |
 
 ### Variable Details
 
@@ -201,7 +185,7 @@ Absolute path to the Honcho server's `.env` configuration file. This enables:
 - **Reading** all Honcho configuration in the Settings tab
 - **Writing** model settings directly from the dashboard
 - **Backup/restore** of configuration
-- **Apply & Restart** to apply changes
+- **Save & Restart** to apply changes
 
 Example: `/opt/honcho/.env` or `/home/user/honcho/config/.env`
 
@@ -272,7 +256,7 @@ If running in Docker, ensure:
 
 ### Restart Button Returns 500
 
-**Symptom:** Clicking "Apply & Restart" fails
+**Symptom:** Clicking "Save & Restart" fails
 
 **Solutions:**
 1. Set `HONCHO_COMPOSE_DIR` to the correct path
@@ -320,11 +304,7 @@ python3 -m uvicorn app:app --host 0.0.0.0 --port 5000 --reload
 
 ### Logging
 
-Hombre uses Python's built-in logging. To increase verbosity:
-
-```bash
-LOG_LEVEL=DEBUG python3 -m uvicorn app:app --host 0.0.0.0 --port 5000 --reload
-```
+Hombre uses Python's built-in logging. `app.py` configures the root logger at INFO; it does not read a `LOG_LEVEL` environment variable.
 
 ### Debugging
 
@@ -350,6 +330,6 @@ curl -X POST http://localhost:5000/api/export/workspace/my-ws \
   -o export.json
 
 # Import workspace
-curl -X POST http://localhost:5000/api/import/workspace \
+curl -X POST http://localhost:5000/api/export/import/workspace \
   -F "file=@export.json"
 ```

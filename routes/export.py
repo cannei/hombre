@@ -7,16 +7,24 @@ to a portable JSON format, and import from that format into a workspace.
 
 import json
 import os
-import re
 import asyncio
 import logging
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import httpx
 from fastapi import APIRouter, Body, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
+
+from routes.honcho import (
+    VALID_ID,
+    extract_items,
+    get_api_prefix,
+    honcho_paginate_post,
+    honcho_request as _honcho_request,
+    validate_proxy_path,
+)
 
 log = logging.getLogger("hombre")
 
@@ -24,12 +32,10 @@ router = APIRouter(prefix="/api/export", tags=["export"])
 workspace_router = APIRouter(prefix="/api/workspaces", tags=["workspaces"])
 
 EXPORT_VERSION = "1.0"
-# NOTE: VALID_ID is also defined in app.py. Both are kept in sync intentionally
-# to avoid circular imports; update both if the pattern changes.
-VALID_ID = re.compile(r"^[a-zA-Z0-9_-]+$")
 MAX_IMPORT_SIZE = 10 * 1024 * 1024  # 10MB limit for import files
 
 TRASH_DIR = Path(os.environ.get("HOMBRE_DATA_DIR", "data")) / "trash"
+_trash_lock = asyncio.Lock()
 
 # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -70,72 +76,6 @@ def validate_export_format(data: dict) -> tuple[bool, str]:
     return True, ""
 
 
-def _get_honcho_client():
-    """Get the httpx client from the running app module.
-
-    When run as ``python app.py``, the module is registered as ``__main__``
-    in sys.modules, not ``app``.  We check both to find the live client.
-    """
-    import sys
-
-    for key in ("app", "__main__"):
-        mod = sys.modules.get(key)
-        if mod is not None and getattr(mod, "_client", None) is not None:
-            return mod._client
-    return None
-
-
-async def _honcho_request(method: str, path: str, body: Any = None) -> Any:
-    """Make a request to the Honcho API through the app's httpx client."""
-    client = _get_honcho_client()
-    if client is None:
-        raise HTTPException(status_code=503, detail="honcho_client_not_ready")
-
-    try:
-        if method == "GET":
-            resp = await client.get(path)
-        elif method == "POST":
-            resp = await client.post(path, json=body or {})
-        elif method == "DELETE":
-            resp = await client.delete(path)
-        else:
-            raise HTTPException(status_code=400, detail=f"unsupported_method: {method}")
-
-        if resp.status_code >= 400:
-            detail = ""
-            try:
-                resp_json = resp.json()
-                # Unwrap upstream {"detail": "..."} to avoid double-nesting
-                if isinstance(resp_json, dict) and "detail" in resp_json:
-                    detail = resp_json["detail"]
-                else:
-                    detail = resp_json
-            except Exception:
-                detail = resp.text
-            log.warning("Honcho API error %d on %s %s: %s", resp.status_code, method, path, detail)
-            raise HTTPException(status_code=resp.status_code, detail=detail)
-
-        try:
-            return resp.json()
-        except Exception:
-            return resp.text
-
-    except httpx.ConnectError as e:
-        log.error("Honcho unreachable during %s %s: %s", method, path, e)
-        raise HTTPException(status_code=502, detail="honcho_unreachable")
-    except httpx.TimeoutException as e:
-        log.error("Honcho timeout on %s %s: %s", method, path, e)
-        raise HTTPException(status_code=504, detail="honcho_timeout")
-    except httpx.TransportError as e:
-        log.error("Honcho transport error on %s %s: %s", method, path, e)
-        raise HTTPException(status_code=502, detail=f"honcho_transport_error: {e}")
-    except HTTPException:
-        raise
-    except Exception as e:
-        log.error("Honcho request failed: %s %s %s — %s", method, path, body, e)
-        raise HTTPException(status_code=502, detail="honcho_proxy_error")
-
-
 async def _export_messages(wid: str, sessions: list[dict]) -> dict[str, list[dict]]:
     """Export all messages for all sessions in a workspace, keyed by session_id."""
     messages: dict[str, list[dict]] = {}
@@ -144,8 +84,11 @@ async def _export_messages(wid: str, sessions: list[dict]) -> dict[str, list[dic
         if not sid:
             continue
         try:
-            data = await _honcho_request("POST", f"/v3/workspaces/{wid}/sessions/{sid}/messages/list", {"filters": {}})
-            messages[sid] = data.get("items", [])
+            messages[sid] = await honcho_paginate_post(
+                f"/workspaces/{wid}/sessions/{sid}/messages/list",
+                {"filters": {}},
+                fallback_keys=("messages",),
+            )
         except HTTPException as e:
             log.warning("Failed to export messages for session %s: %s", sid, e.detail)
             messages[sid] = []
@@ -175,10 +118,18 @@ def _load_trash() -> dict:
 
 
 def _save_trash(data: dict) -> None:
-    """Persist trashed conclusions to disk."""
+    """Persist trashed conclusions to disk atomically."""
     TRASH_DIR.mkdir(parents=True, exist_ok=True)
     trash_file = TRASH_DIR / "conclusions.json"
-    trash_file.write_text(json.dumps(data, indent=2))
+    fd, tmp_path = tempfile.mkstemp(dir=TRASH_DIR, prefix=".conclusions-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2))
+        os.replace(tmp_path, trash_file)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 
 # ─── Export Endpoints ─────────────────────────────────────────────────────
@@ -195,14 +146,13 @@ async def export_workspace(wid: str):
 
     log.info("Exporting workspace %s", wid)
 
-    # Fetch all data in parallel-ish (sequential for simplicity, but could parallelize)
-    peers_data = await _honcho_request("POST", f"/v3/workspaces/{wid}/peers/list", {"filters": {}})
-    sessions_data = await _honcho_request("POST", f"/v3/workspaces/{wid}/sessions/list", {"filters": {}})
-    conclusions_data = await _honcho_request("POST", f"/v3/workspaces/{wid}/conclusions/list", {"filters": {}})
+    raw_peers = await honcho_paginate_post(f"/workspaces/{wid}/peers/list", {"filters": {}}, fallback_keys=("peers",))
+    raw_sessions = await honcho_paginate_post(f"/workspaces/{wid}/sessions/list", {"filters": {}}, fallback_keys=("sessions",))
+    raw_conclusions = await honcho_paginate_post(f"/workspaces/{wid}/conclusions/list", {"filters": {}}, fallback_keys=("conclusions",))
 
-    peers = _strip_internal_fields(peers_data.get("items", []))
-    sessions = _strip_internal_fields(sessions_data.get("items", []))
-    conclusions = _strip_internal_fields(conclusions_data.get("items", []))
+    peers = _strip_internal_fields(raw_peers)
+    sessions = _strip_internal_fields(raw_sessions)
+    conclusions = _strip_internal_fields(raw_conclusions)
 
     messages = await _export_messages(wid, sessions)
 
@@ -235,26 +185,28 @@ async def export_peer(wid: str, pid: str):
     log.info("Exporting peer %s/%s", wid, pid)
 
     # Get peer info
-    peers_data = await _honcho_request("POST", f"/v3/workspaces/{wid}/peers/list", {"filters": {}})
-    peer = next((p for p in peers_data.get("items", []) if p.get("id") == pid), None)
+    peers_list = await honcho_paginate_post(f"/workspaces/{wid}/peers/list", {"filters": {}}, fallback_keys=("peers",))
+    peer = next((p for p in peers_list if p.get("id") == pid), None)
     if not peer:
         raise HTTPException(status_code=404, detail="peer_not_found")
 
     # Get representation and card
     try:
-        representation = await _honcho_request("POST", f"/v3/workspaces/{wid}/peers/{pid}/representation", {})
+        representation = await _honcho_request("POST", f"/workspaces/{wid}/peers/{pid}/representation", {})
     except HTTPException:
         representation = {}
 
     try:
-        card = await _honcho_request("GET", f"/v3/workspaces/{wid}/peers/{pid}/card")
+        card = await _honcho_request("GET", f"/workspaces/{wid}/peers/{pid}/card")
     except HTTPException:
         card = {}
 
     # Get conclusions for this peer
-    conclusions_data = await _honcho_request("POST", f"/v3/workspaces/{wid}/conclusions/list", {
-        "filters": {"observer_id": pid}
-    })
+    conclusions_list = await honcho_paginate_post(
+        f"/workspaces/{wid}/conclusions/list",
+        {"filters": {"observer_id": pid}},
+        fallback_keys=("conclusions",),
+    )
 
     export = {
         "hombre_export": True,
@@ -266,7 +218,7 @@ async def export_peer(wid: str, pid: str):
             "peer": _strip_internal_fields([peer])[0] if peer else None,
             "representation": representation,
             "card": card,
-            "conclusions": _strip_internal_fields(conclusions_data.get("items", [])),
+            "conclusions": _strip_internal_fields(conclusions_list),
         },
     }
 
@@ -282,7 +234,11 @@ async def export_conclusions(wid: str):
 
     log.info("Exporting conclusions for workspace %s", wid)
 
-    conclusions_data = await _honcho_request("POST", f"/v3/workspaces/{wid}/conclusions/list", {"filters": {}})
+    conclusions_list = await honcho_paginate_post(
+        f"/workspaces/{wid}/conclusions/list",
+        {"filters": {}},
+        fallback_keys=("conclusions",),
+    )
 
     export = {
         "hombre_export": True,
@@ -290,7 +246,7 @@ async def export_conclusions(wid: str):
         "export_date": datetime.now(timezone.utc).isoformat(),
         "workspace_id": wid,
         "data": {
-            "conclusions": _strip_internal_fields(conclusions_data.get("items", [])),
+            "conclusions": _strip_internal_fields(conclusions_list),
         },
     }
 
@@ -320,8 +276,8 @@ class MergeRequest(BaseModel):
 async def _workspace_exists(wid: str) -> bool:
     """Check if a workspace exists by listing all workspaces."""
     try:
-        ws_data = await _honcho_request("POST", "/v3/workspaces/list", {"filters": {}})
-        return any(w.get("id") == wid for w in ws_data.get("items", []))
+        workspaces = await honcho_paginate_post("/workspaces/list", {"filters": {}}, fallback_keys=("workspaces",))
+        return any(w.get("id") == wid for w in workspaces)
     except HTTPException as e:
         log.warning("Failed to check workspace existence for %s: %s", wid, e.detail)
         return False
@@ -330,8 +286,7 @@ async def _workspace_exists(wid: str) -> bool:
 async def _fetch_peers(wid: str) -> list[dict]:
     """Fetch all peers from a workspace."""
     try:
-        data = await _honcho_request("POST", f"/v3/workspaces/{wid}/peers/list", {"filters": {}})
-        return data.get("items", [])
+        return await honcho_paginate_post(f"/workspaces/{wid}/peers/list", {"filters": {}}, fallback_keys=("peers",))
     except HTTPException as e:
         log.warning("Failed to fetch peers for workspace %s: %s", wid, e.detail)
         return []
@@ -340,8 +295,7 @@ async def _fetch_peers(wid: str) -> list[dict]:
 async def _fetch_sessions(wid: str) -> list[dict]:
     """Fetch all sessions from a workspace."""
     try:
-        data = await _honcho_request("POST", f"/v3/workspaces/{wid}/sessions/list", {"filters": {}})
-        return data.get("items", [])
+        return await honcho_paginate_post(f"/workspaces/{wid}/sessions/list", {"filters": {}}, fallback_keys=("sessions",))
     except HTTPException as e:
         log.warning("Failed to fetch sessions for workspace %s: %s", wid, e.detail)
         return []
@@ -518,7 +472,7 @@ async def merge_workspaces(req: MergeRequest):
 
         # Create the peer in target workspace
         try:
-            await _honcho_request("POST", f"/v3/workspaces/{target_wid}/peers/create", {"id": new_id})
+            await _honcho_request("POST", f"/workspaces/{target_wid}/peers", {"id": new_id})
             report["peers_copied"] += 1
             log.info("Merged peer: %s -> %s%s", pid, new_id, " (renamed)" if is_conflict and strategy == "rename" else "")
         except HTTPException as e:
@@ -556,7 +510,7 @@ async def merge_workspaces(req: MergeRequest):
 
         # Create the session in target workspace
         try:
-            await _honcho_request("POST", f"/v3/workspaces/{target_wid}/sessions/create", {"id": new_id})
+            await _honcho_request("POST", f"/workspaces/{target_wid}/sessions", {"id": new_id})
             report["sessions_copied"] += 1
             log.info("Merged session: %s -> %s%s", sid, new_id, " (renamed)" if is_conflict and strategy == "rename" else "")
         except HTTPException as e:
@@ -592,13 +546,13 @@ async def delete_conclusion(wid: str, cid: str):
     # Try to fetch the full conclusion data before deleting
     conclusion_data = {"id": cid}
     try:
-        result = await _honcho_request("GET", f"/v3/workspaces/{wid}/conclusions/{cid}")
+        result = await _honcho_request("GET", f"/workspaces/{wid}/conclusions/{cid}")
         if isinstance(result, dict):
             conclusion_data = result
     except HTTPException:
         # Fallback: try list endpoint to find the conclusion
         try:
-            result = await _honcho_request("POST", f"/v3/workspaces/{wid}/conclusions/list", {
+            result = await _honcho_request("POST", f"/workspaces/{wid}/conclusions/list", {
                 "filters": {"observer_id": cid}
             })
             items = result.get("items", []) if isinstance(result, dict) else []
@@ -609,17 +563,17 @@ async def delete_conclusion(wid: str, cid: str):
             pass
 
     # Save to trash before deleting from Honcho
-    # CRITICAL FIX: _load_trash() and _save_trash() do synchronous file I/O.
-    trash = await asyncio.to_thread(_load_trash)
-    trash["conclusions"].append({
-        "workspace_id": wid,
-        "conclusion": conclusion_data,
-        "deleted_at": datetime.now(timezone.utc).isoformat(),
-    })
-    await asyncio.to_thread(_save_trash, trash)
+    async with _trash_lock:
+        trash = await asyncio.to_thread(_load_trash)
+        trash["conclusions"].append({
+            "workspace_id": wid,
+            "conclusion": conclusion_data,
+            "deleted_at": datetime.now(timezone.utc).isoformat(),
+        })
+        await asyncio.to_thread(_save_trash, trash)
 
     # Delete from Honcho
-    await _honcho_request("DELETE", f"/v3/workspaces/{wid}/conclusions/{cid}")
+    await _honcho_request("DELETE", f"/workspaces/{wid}/conclusions/{cid}")
     return {"status": "deleted", "workspace_id": wid, "conclusion_id": cid}
 
 
@@ -638,7 +592,7 @@ async def delete_message(wid: str, sid: str, mid: str):
         raise HTTPException(status_code=400, detail="invalid_message_id")
 
     log.info("Deleting message %s from session %s in workspace %s", mid, sid, wid)
-    result = await _honcho_request("DELETE", f"/v3/workspaces/{wid}/sessions/{sid}/messages/{mid}")
+    await _honcho_request("DELETE", f"/workspaces/{wid}/sessions/{sid}/messages/{mid}")
     return {"status": "deleted", "workspace_id": wid, "session_id": sid, "message_id": mid}
 
 
@@ -648,21 +602,28 @@ async def delete_message(wid: str, sid: str, mid: str):
 
 
 @workspace_router.get("/{path:path}")
-async def workspace_proxy_get(path: str):
+async def workspace_proxy_get(request: Request, path: str):
     """Catch-all GET proxy so workspace_router doesn't block list/detail requests."""
-    full_path = f"/v3/workspaces/{path}" if path else "/v3/workspaces/list"
-    return await _honcho_request("GET", full_path)
+    decoded = validate_proxy_path(path)
+    if decoded is None:
+        raise HTTPException(status_code=400, detail="invalid_path")
+    full_path = f"/workspaces/{decoded}" if decoded else "/workspaces/list"
+    # Forward ?target= / ?page= / ?size= etc.; Honcho silently ignores what it never receives.
+    return await _honcho_request("GET", full_path, params=list(request.query_params.multi_items()))
 
 
 @workspace_router.post("/{path:path}")
 async def workspace_proxy_post(request: Request, path: str):
     """Catch-all POST proxy so workspace_router doesn't block list/create requests."""
+    decoded = validate_proxy_path(path)
+    if decoded is None:
+        raise HTTPException(status_code=400, detail="invalid_path")
     try:
         body = await request.json()
     except Exception:
         body = {}
-    full_path = f"/v3/workspaces/{path}" if path else "/v3/workspaces/list"
-    return await _honcho_request("POST", full_path, body)
+    full_path = f"/workspaces/{decoded}" if decoded else "/workspaces/list"
+    return await _honcho_request("POST", full_path, body, params=list(request.query_params.multi_items()))
 
 
 # ─── Trash Endpoints ──────────────────────────────────────────────────────
@@ -673,7 +634,8 @@ trash_router = APIRouter(prefix="/api/trash", tags=["trash"])
 @trash_router.get("/conclusions")
 async def list_trashed_conclusions():
     """List all conclusions currently in trash."""
-    return await asyncio.to_thread(_load_trash)
+    async with _trash_lock:
+        return await asyncio.to_thread(_load_trash)
 
 
 @trash_router.post("/conclusions/{cid}/restore")
@@ -686,29 +648,30 @@ async def restore_trashed_conclusion(cid: str):
     if not VALID_ID.match(cid):
         raise HTTPException(status_code=400, detail="invalid_conclusion_id")
 
-    trash = await asyncio.to_thread(_load_trash)
-    idx = next(
-        (i for i, item in enumerate(trash["conclusions"]) if item["conclusion"].get("id") == cid),
-        None,
-    )
-    if idx is None:
-        raise HTTPException(status_code=404, detail="conclusion_not_found_in_trash")
+    async with _trash_lock:
+        trash = await asyncio.to_thread(_load_trash)
+        idx = next(
+            (i for i, item in enumerate(trash["conclusions"]) if item["conclusion"].get("id") == cid),
+            None,
+        )
+        if idx is None:
+            raise HTTPException(status_code=404, detail="conclusion_not_found_in_trash")
 
-    item = trash["conclusions"][idx]
-    wid = item["workspace_id"]
-    conclusion = item["conclusion"]
+        item = trash["conclusions"][idx]
+        wid = item["workspace_id"]
+        conclusion = item["conclusion"]
 
-    if not VALID_ID.match(wid):
-        raise HTTPException(status_code=400, detail="invalid_workspace_id")
+        if not VALID_ID.match(wid):
+            raise HTTPException(status_code=400, detail="invalid_workspace_id")
 
-    log.info("Restoring conclusion %s to workspace %s", cid, wid)
+        log.info("Restoring conclusion %s to workspace %s", cid, wid)
 
-    # Post back to Honcho
-    await _honcho_request("POST", f"/v3/workspaces/{wid}/conclusions", conclusion)
+        # Post back to Honcho
+        await _honcho_request("POST", f"/workspaces/{wid}/conclusions", conclusion)
 
-    # Remove from trash
-    trash["conclusions"].pop(idx)
-    await asyncio.to_thread(_save_trash, trash)
+        # Remove from trash
+        trash["conclusions"].pop(idx)
+        await asyncio.to_thread(_save_trash, trash)
 
     return {"status": "restored", "conclusion_id": cid, "workspace_id": wid}
 
@@ -719,17 +682,18 @@ async def permanent_delete_from_trash(cid: str):
     if not VALID_ID.match(cid):
         raise HTTPException(status_code=400, detail="invalid_conclusion_id")
 
-    trash = await asyncio.to_thread(_load_trash)
-    idx = next(
-        (i for i, item in enumerate(trash["conclusions"]) if item["conclusion"].get("id") == cid),
-        None,
-    )
-    if idx is None:
-        raise HTTPException(status_code=404, detail="conclusion_not_found_in_trash")
+    async with _trash_lock:
+        trash = await asyncio.to_thread(_load_trash)
+        idx = next(
+            (i for i, item in enumerate(trash["conclusions"]) if item["conclusion"].get("id") == cid),
+            None,
+        )
+        if idx is None:
+            raise HTTPException(status_code=404, detail="conclusion_not_found_in_trash")
 
-    log.info("Permanently deleting conclusion %s from trash", cid)
-    trash["conclusions"].pop(idx)
-    await asyncio.to_thread(_save_trash, trash)
+        log.info("Permanently deleting conclusion %s from trash", cid)
+        trash["conclusions"].pop(idx)
+        await asyncio.to_thread(_save_trash, trash)
 
     return {"status": "permanently_deleted", "conclusion_id": cid}
 
@@ -794,39 +758,27 @@ async def _check_conflicts(target_ws: str, export_data: dict) -> dict:
     }
 
     # Check if target workspace exists
-    try:
-        ws_data = await _honcho_request("POST", "/v3/workspaces/list", {"filters": {}})
-        ws_ids = [w.get("id", "") for w in ws_data.get("items", [])]
-        workspace_exists = target_ws in ws_ids
-    except HTTPException:
-        workspace_exists = False
-
+    workspace_exists = await _workspace_exists(target_ws)
     conflicts["workspace_exists"] = workspace_exists
 
     if not workspace_exists:
         return conflicts
 
     # Check peer conflicts
-    try:
-        peers_data = await _honcho_request("POST", f"/v3/workspaces/{target_ws}/peers/list", {"filters": {}})
-        existing_peer_ids = {p.get("id", "") for p in peers_data.get("items", [])}
-        for peer in export_data.get("peers", []):
-            pid = peer.get("id", "")
-            if pid in existing_peer_ids:
-                conflicts["peer_conflicts"].append(pid)
-    except HTTPException:
-        pass
+    existing_peers = await _fetch_peers(target_ws)
+    existing_peer_ids = {p.get("id", "") for p in existing_peers}
+    for peer in export_data.get("peers", []):
+        pid = peer.get("id", "")
+        if pid in existing_peer_ids:
+            conflicts["peer_conflicts"].append(pid)
 
     # Check session conflicts
-    try:
-        sessions_data = await _honcho_request("POST", f"/v3/workspaces/{target_ws}/sessions/list", {"filters": {}})
-        existing_session_ids = {s.get("id", "") for s in sessions_data.get("items", [])}
-        for session in export_data.get("sessions", []):
-            sid = session.get("id", "")
-            if sid in existing_session_ids:
-                conflicts["session_conflicts"].append(sid)
-    except HTTPException:
-        pass
+    existing_sessions = await _fetch_sessions(target_ws)
+    existing_session_ids = {s.get("id", "") for s in existing_sessions}
+    for session in export_data.get("sessions", []):
+        sid = session.get("id", "")
+        if sid in existing_session_ids:
+            conflicts["session_conflicts"].append(sid)
 
     conflicts["has_conflicts"] = (
         len(conflicts["peer_conflicts"]) > 0 or len(conflicts["session_conflicts"]) > 0
@@ -862,6 +814,9 @@ async def import_confirm(req: ImportConfirmRequest):
         "errors": [],
     }
 
+    # Fetch existing peers once before looping
+    existing_peer_ids = {p.get("id", "") for p in await _fetch_peers(req.workspace_id) if p.get("id")}
+
     # Create peers
     for peer in data.get("peers", []):
         old_id = peer.get("id", "")
@@ -870,34 +825,25 @@ async def import_confirm(req: ImportConfirmRequest):
 
         new_id = id_mapping.get(old_id, old_id)
 
-        # Check conflict
-        try:
-            existing = await _honcho_request("POST", f"/v3/workspaces/{req.workspace_id}/peers/list", {"filters": {}})
-            existing_ids = {p.get("id", "") for p in existing.get("items", [])}
-        except HTTPException:
-            existing_ids = set()
-
-        if new_id in existing_ids:
+        if new_id in existing_peer_ids:
             if strategy == "skip":
                 imported["peers_skipped"].append(old_id)
                 continue
             elif strategy == "rename":
-                # Generate a unique ID
-                candidate = f"{new_id}-imported"
-                counter = 1
-                while candidate in existing_ids:
-                    candidate = f"{new_id}-imported-{counter}"
-                    counter += 1
-                new_id = candidate
+                new_id = _resolve_conflict_id(new_id, existing_peer_ids, suffix="imported")
             # overwrite: just create (will replace if API allows)
 
         try:
-            await _honcho_request("POST", f"/v3/workspaces/{req.workspace_id}/peers/create", {"id": new_id})
+            await _honcho_request("POST", f"/workspaces/{req.workspace_id}/peers", {"id": new_id})
+            existing_peer_ids.add(new_id)
             imported["peers_created"].append({"old_id": old_id, "new_id": new_id})
             log.info("Created peer: %s -> %s", old_id, new_id)
         except HTTPException as e:
             imported["errors"].append(f"peer '{old_id}': {e.detail}")
             log.warning("Failed to create peer %s: %s", old_id, e.detail)
+
+    # Fetch existing sessions once before looping
+    existing_session_ids = {s.get("id", "") for s in await _fetch_sessions(req.workspace_id) if s.get("id")}
 
     # Create sessions
     for session in data.get("sessions", []):
@@ -907,27 +853,16 @@ async def import_confirm(req: ImportConfirmRequest):
 
         new_id = id_mapping.get(old_id, old_id)
 
-        # Check conflict
-        try:
-            existing = await _honcho_request("POST", f"/v3/workspaces/{req.workspace_id}/sessions/list", {"filters": {}})
-            existing_ids = {s.get("id", "") for s in existing.get("items", [])}
-        except HTTPException:
-            existing_ids = set()
-
-        if new_id in existing_ids:
+        if new_id in existing_session_ids:
             if strategy == "skip":
                 imported["sessions_skipped"].append(old_id)
                 continue
             elif strategy == "rename":
-                candidate = f"{new_id}-imported"
-                counter = 1
-                while candidate in existing_ids:
-                    candidate = f"{new_id}-imported-{counter}"
-                    counter += 1
-                new_id = candidate
+                new_id = _resolve_conflict_id(new_id, existing_session_ids, suffix="imported")
 
         try:
-            await _honcho_request("POST", f"/v3/workspaces/{req.workspace_id}/sessions/create", {"id": new_id})
+            await _honcho_request("POST", f"/workspaces/{req.workspace_id}/sessions", {"id": new_id})
+            existing_session_ids.add(new_id)
             imported["sessions_created"].append({"old_id": old_id, "new_id": new_id})
             log.info("Created session: %s -> %s", old_id, new_id)
         except HTTPException as e:

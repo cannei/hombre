@@ -52,29 +52,30 @@ ALTER TABLE soft_deletes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
 
--- Policies: service role can do everything, anon can read
--- (service role bypasses RLS by default, but these policies make intent explicit)
+-- Policies: service role has full access; authenticated users may read.
+-- Unauthenticated anon keys must NOT have public SELECT access to audit logs
+-- or internal soft-delete/notification records.
 
 CREATE POLICY "Service role can do everything on soft_deletes"
     ON soft_deletes FOR ALL
     USING (auth.role() = 'service_role');
 
-CREATE POLICY "Anon can read soft_deletes"
+CREATE POLICY "Authenticated users can read soft_deletes"
     ON soft_deletes FOR SELECT
-    USING (true);
+    USING (auth.role() = 'authenticated');
 
 CREATE POLICY "Service role can do everything on notifications"
     ON notifications FOR ALL
     USING (auth.role() = 'service_role');
 
-CREATE POLICY "Anon can read notifications"
+CREATE POLICY "Authenticated users can read notifications"
     ON notifications FOR SELECT
-    USING (true);
+    USING (auth.role() = 'authenticated');
 
 CREATE POLICY "Service role can do everything on audit_logs"
     ON audit_logs FOR ALL
     USING (auth.role() = 'service_role');
 
-CREATE POLICY "Anon can read audit_logs"
+CREATE POLICY "Authenticated users can read audit_logs"
     ON audit_logs FOR SELECT
-    USING (true);
+    USING (auth.role() = 'authenticated');

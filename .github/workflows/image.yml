@@ -1,0 +1,119 @@
+name: image
+
+# Build, test and scan on PRs, pushes and a weekly schedule.
+# This workflow does not publish or deploy an image. Publication and deployment
+# require a separate decision and review.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"   # Mondays 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Unit tests on every Python minor we might move to + JS syntax checks.
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - run: node --check static/app.js && node --check static/features.js
+
+  # Fails (and so emails the owner) when a newer Python minor exists on dhi.io
+  # than the one in the Dockerfile. Dependabot cannot see it: the tag is built
+  # from an ARG.
+  python-minor-available:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare Dockerfile PYTHON_VERSION with dhi.io
+        run: |
+          current=$(sed -n 's/^ARG PYTHON_VERSION=//p' Dockerfile | head -1)
+          major=${current%%.*}; minor=${current##*.}
+          next="${major}.$((minor + 1))"
+          if docker manifest inspect "dhi.io/python:${next}-dev" >/dev/null 2>&1; then
+            echo "::error::dhi.io/python:${next} is available; the Dockerfile uses ${current}. Check the tests job for ${next}, then bump ARG PYTHON_VERSION."
+            exit 1
+          fi
+          echo "Python ${current} is the newest minor on dhi.io."
+
+  # Optional forward-compatibility check against a live Honcho OpenAPI spec
+  # when HONCHO_OPENAPI_URL is provided as a repository/environment variable.
+  honcho-compat:
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && vars.HONCHO_OPENAPI_URL != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - run: pip install -r requirements.txt
+      - name: Verify Honcho API contract
+        env:
+          HONCHO_OPENAPI_URL: ${{ vars.HONCHO_OPENAPI_URL }}
+        run: python -m unittest tests/test_honcho_contract.py -v
+
+  build:
+    needs: tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      # 1) Build default hardened runtime image (the Dockerfile runs unit tests).
+      - name: Build (amd64, local)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' }}
+          tags: hombre:ci
+          build-args: |
+            VCS_REF=${{ github.sha }}
+
+      - name: Smoke test the hardened image
+        run: |
+          docker run --rm --entrypoint python hombre:ci --version
+          id=$(docker run -d --read-only --tmpfs /tmp --tmpfs /app/data --tmpfs /app/logs \
+                 --cap-drop ALL --security-opt no-new-privileges:true --user 65532:65532 \
+                 -e HONCHO_URL=http://127.0.0.1:1 -p 5000:5000 hombre:ci)
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:5000/api/health && ok=1 && break
+            sleep 1
+          done
+          curl -fsSI http://127.0.0.1:5000/api/auth/status | grep -qi "x-content-type-options: nosniff"
+          docker logs "$id" | tail -5
+          docker rm -f "$id" >/dev/null
+          test "${ok:-0}" = 1
+
+      - name: Scan for known vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: hombre:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true   # only fail on things an update could fix
+          exit-code: "1"
+
+      # Publication is intentionally not configured.
