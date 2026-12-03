@@ -35,7 +35,7 @@ The test suite uses a mocked Honcho API. It is not a substitute for testing auth
 
 Python dependencies in `requirements.txt` are pinned. Rebuilding does **not** update those pins. Dependabot is configured to propose updates, but its configuration and the draft GitHub Actions workflow have not been exercised on GitHub. `httpx` currently stays at 0.28.1 because Supabase 2.34.1 requires `<0.29`; revisit the constraint when Supabase supports a newer release.
 
-The draft `.github/workflows/image.yml` builds, tests and scans on its configured events. It does **not** publish or deploy an image. Its scan gate will currently fail on the HIGH findings listed above. A Git sync or image watcher is not a substitute for rebuilding when a base image changes.
+The `.github/workflows/image.yml` workflow builds, tests, smoke-tests, and Trivy-scans the image on its configured events, and publishes multi-arch `ghcr.io/cannei/hombre:latest` on `main`, weekly schedule, and manual `workflow_dispatch` runs once all checks pass. GHCR packages default to private until changed in GitHub package settings. A Git sync or image watcher is not a substitute for rebuilding when a base image changes.
 
 ## Deployment safety
 
