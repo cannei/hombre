@@ -522,7 +522,7 @@ data: [DONE]
 ## Additional Hombre Endpoints
 
 - **Auth (`/api/auth/*`)**: `GET /api/auth/status`, `POST /api/auth/login`, `POST /api/auth/magic-link`, `POST /api/auth/logout`
-- **Sync (`/api/sync/*`)**: `POST /api/sync/trigger`, `GET /api/sync/status/{wid}`
+- **Sync (`/api/sync/*`)**: `POST /api/sync/trigger`, `POST /api/sync/trigger-batch`, `GET /api/sync/status/{wid}`
 - **Settings (`/api/settings/*`)**: `GET /api/settings/users`, `POST /api/settings/users`, `GET /api/settings/supabase`, `POST /api/settings/supabase`
 - **Soft Delete (`/api/soft-delete/*`)**: `POST /api/soft-delete`, `POST /api/soft-delete/check`, `GET /api/soft-delete/list`, `POST /api/soft-delete/restore`
 - **Trash (`/api/trash/*`)**: `GET /api/trash/conclusions`, `POST /api/trash/conclusions/{cid}/restore`, `DELETE /api/trash/conclusions/{cid}`

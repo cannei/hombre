@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, field_validator
 
-from routes.honcho import VALID_ID, honcho_request as _honcho_request
+from routes.honcho import VALID_ID, honcho_paginate_post, honcho_request as _honcho_request
 from routes.supabase import get_admin_client, is_admin_configured, reset_clients
 from routes.security import _users_cache, ROLE_PERMISSIONS
 
@@ -776,3 +776,87 @@ async def sync_status(wid: str, request: Request):
     except HTTPException as e:
         log.warning("Sync status failed for %s: %s", wid, e.detail)
         raise HTTPException(status_code=502, detail=f"sync_status_failed: {e.detail}")
+
+
+class SyncBatchRequest(BaseModel):
+    workspace_id: str | None = None
+    dream_type: str = "card_refresh"
+    rebuild: bool = True
+    only_missing_cards: bool = True
+    skip_unobserved: bool = True
+
+
+@sync_router.post("/trigger-batch")
+async def trigger_sync_batch(req: SyncBatchRequest, request: Request):
+    """Schedule a dream for multiple peers (optionally only those missing a peer card)."""
+    if req.workspace_id and not VALID_ID.match(req.workspace_id):
+        raise HTTPException(status_code=400, detail="invalid_workspace_id")
+    if not VALID_ID.match(req.dream_type):
+        raise HTTPException(status_code=400, detail="invalid_dream_type")
+
+    user = _get_user(request)
+    if req.workspace_id:
+        workspace_ids = [req.workspace_id]
+    else:
+        workspaces = await honcho_paginate_post("/workspaces/list", {}, fallback_keys=("workspaces",))
+        workspace_ids = [w["id"] for w in workspaces if w.get("id")]
+
+    scheduled: list[str] = []
+    skipped: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+
+    for wid in workspace_ids:
+        if not VALID_ID.match(wid):
+            continue
+        try:
+            peers = await honcho_paginate_post(
+                f"/workspaces/{wid}/peers/list",
+                {"filters": {}},
+                fallback_keys=("peers",),
+            )
+        except HTTPException as e:
+            errors.append({"peer": wid, "error": str(e.detail)})
+            continue
+
+        for peer in peers:
+            pid = peer.get("id", "")
+            if not pid or not VALID_ID.match(pid):
+                continue
+
+            if req.skip_unobserved and (peer.get("configuration") or {}).get("observe_me") is False:
+                skipped.append({"peer": f"{wid}/{pid}", "reason": "observe_me_false"})
+                continue
+
+            if req.only_missing_cards:
+                try:
+                    card_resp = await _honcho_request("GET", f"/workspaces/{wid}/peers/{pid}/card")
+                    card_items = card_resp.get("peer_card") if isinstance(card_resp, dict) else None
+                    if card_items:
+                        skipped.append({"peer": f"{wid}/{pid}", "reason": "has_card"})
+                        continue
+                except HTTPException:
+                    pass
+
+            body: dict = {"observer": pid, "dream_type": req.dream_type}
+            if req.rebuild:
+                body["rebuild"] = True
+
+            try:
+                await _honcho_request("POST", f"/workspaces/{wid}/schedule_dream", body=body)
+                scheduled.append(f"{wid}/{pid}")
+            except HTTPException as e:
+                errors.append({"peer": f"{wid}/{pid}", "error": str(e.detail)})
+
+    _audit_fire_and_forget(
+        "sync.trigger_batch",
+        user=user,
+        detail=f"scheduled={len(scheduled)} skipped={len(skipped)} errors={len(errors)}",
+    )
+    return {
+        "status": "ok",
+        "scheduled": scheduled,
+        "skipped": skipped,
+        "errors": errors,
+        "scheduled_count": len(scheduled),
+        "skipped_count": len(skipped),
+    }
