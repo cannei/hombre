@@ -166,6 +166,7 @@ python3 app.py
 | `POST` | `/api/auth/magic-link` | Send Supabase magic link |
 | `POST` | `/api/auth/logout` | Logout current user |
 | `POST` | `/api/sync/trigger` | Manual sync — triggers Honcho's `schedule_dream` |
+| `POST` | `/api/sync/trigger-batch` | Batch-schedule dreams for all or missing-card peers |
 | `GET` | `/api/sync/status/{wid}` | Queue status for a workspace |
 | `GET` | `/api/settings/read` | Read Honcho `.env` settings |
 | `POST` | `/api/settings/write` | Write settings to Honcho `.env` |

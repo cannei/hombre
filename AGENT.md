@@ -96,6 +96,7 @@ python -m unittest discover -s tests -v
 
 ### Sync (`routes/settings.py` — sync_router)
 - `POST /api/sync/trigger` — Trigger manual sync (body: `{workspace_id, observer?, dream_type?}`)
+- `POST /api/sync/trigger-batch` — Batch-schedule dreams across one or all workspaces (`only_missing_cards`, `skip_unobserved`)
 - `GET /api/sync/status/{wid}` — Get queue status for a workspace
 
 ### Soft Delete (`routes/deletes.py`)

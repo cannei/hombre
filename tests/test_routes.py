@@ -193,6 +193,54 @@ class RoutesTestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.calls[-1], "/v4/workspaces/w1/peers/p1/card")
 
+    def test_sync_trigger_batch_filters_cards_and_unobserved(self):
+        scheduled_calls = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            path = req.url.path
+            if path == "/v3/workspaces/list":
+                return httpx.Response(200, json={"items": [{"id": "w1"}, {"id": "w2"}], "pages": 1})
+            if path == "/v3/workspaces/w1/peers/list":
+                return httpx.Response(200, json={
+                    "items": [
+                        {"id": "has_card", "configuration": {"observe_me": True}},
+                        {"id": "missing_card", "configuration": {}},
+                        {"id": "assistant", "configuration": {"observe_me": False}},
+                    ],
+                    "pages": 1,
+                })
+            if path == "/v3/workspaces/w2/peers/list":
+                return httpx.Response(200, json={"items": [{"id": "p2", "configuration": {}}], "pages": 1})
+            if path == "/v3/workspaces/w1/peers/has_card/card":
+                return httpx.Response(200, json={"peer_card": ["fact"]})
+            if path.endswith("/card"):
+                return httpx.Response(200, json={"peer_card": []})
+            if path.endswith("/schedule_dream"):
+                scheduled_calls.append((path, json.loads(req.content.decode())))
+                return httpx.Response(200, json={"status": "ok"})
+            return httpx.Response(200, json={})
+
+        self._set_mock(handler)
+
+        # Single workspace, only missing cards
+        r1 = self.client.post("/api/sync/trigger-batch", json={"workspace_id": "w1"})
+        self.assertEqual(r1.status_code, 200)
+        d1 = r1.json()
+        self.assertEqual(d1["scheduled"], ["w1/missing_card"])
+        self.assertEqual(d1["skipped_count"], 2)
+        self.assertEqual(len(scheduled_calls), 1)
+        self.assertEqual(scheduled_calls[0][1], {"observer": "missing_card", "dream_type": "card_refresh", "rebuild": True})
+
+        # All workspaces, include peers that already have cards
+        scheduled_calls.clear()
+        r2 = self.client.post("/api/sync/trigger-batch", json={"only_missing_cards": False})
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.json()["scheduled"], ["w1/has_card", "w1/missing_card", "w2/p2"])
+
+        # Invalid workspace_id rejected
+        bad = self.client.post("/api/sync/trigger-batch", json={"workspace_id": "../bad"})
+        self.assertEqual(bad.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

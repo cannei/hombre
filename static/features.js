@@ -45,6 +45,12 @@ const DreamsTab = {
             <input type="checkbox" id="dream-rebuild"> Rebuild card from conclusions</label>
           <button class="btn btn-primary" id="dream-run">Run dream</button>
         </div>
+        <div class="search-bar mt-2" style="flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--border)">
+          <label class="text-xs text-muted" style="display:flex;align-items:center;gap:6px">
+            <input type="checkbox" id="dream-all-ws"> All workspaces</label>
+          <button class="btn btn-ghost btn-sm" id="dream-run-missing">Run for peers without a card</button>
+          <button class="btn btn-ghost btn-sm" id="dream-run-all">Run for all peers</button>
+        </div>
       </div>
       <div class="search-bar">
         <select class="input" id="dream-filter" aria-label="Filter by observer" style="max-width:240px">${peerOpts('All observers')}</select>
@@ -59,6 +65,15 @@ const DreamsTab = {
     });
     document.getElementById('dream-refresh').addEventListener('click', () => this.load());
     document.getElementById('dream-run').addEventListener('click', () => this.run());
+    document.getElementById('dream-run-missing').addEventListener('click', () => this.runBatch(true));
+    document.getElementById('dream-run-all').addEventListener('click', () => {
+      const allWs = document.getElementById('dream-all-ws').checked;
+      const scope = allWs ? 'all workspaces' : `workspace "${App.state.workspace?.id}"`;
+      Modal.confirm('Run dreams for all peers', `Schedule dreams for every observed peer in ${scope}?`, async () => {
+        Modal.close();
+        await this.runBatch(false);
+      });
+    });
     await this.load();
   },
 
@@ -85,6 +100,36 @@ const DreamsTab = {
       App.toast(`Failed: ${e.message}`, 'error');
     } finally {
       btn.disabled = false;
+    }
+  },
+
+  async runBatch(onlyMissing) {
+    const ws = App.state.workspace;
+    const dreamType = document.getElementById('dream-type').value;
+    const rebuild = document.getElementById('dream-rebuild').checked;
+    const allWs = document.getElementById('dream-all-ws').checked;
+    const btnMissing = document.getElementById('dream-run-missing');
+    const btnAll = document.getElementById('dream-run-all');
+    btnMissing.disabled = true;
+    btnAll.disabled = true;
+    try {
+      const res = await App.api('sync/trigger-batch', {
+        body: {
+          workspace_id: allWs ? undefined : ws.id,
+          dream_type: dreamType,
+          rebuild,
+          only_missing_cards: onlyMissing,
+        },
+      });
+      const errNote = res.errors?.length ? `, ${res.errors.length} error(s)` : '';
+      App.toast(`Scheduled ${res.scheduled_count}, skipped ${res.skipped_count}${errNote}`, res.errors?.length ? 'warning' : 'success');
+      this.page = 1;
+      setTimeout(() => this.load(), 1500);
+    } catch (e) {
+      App.toast(`Batch failed: ${e.message}`, 'error');
+    } finally {
+      btnMissing.disabled = false;
+      btnAll.disabled = false;
     }
   },
 
