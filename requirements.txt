@@ -1,5 +1,7 @@
-fastapi==0.138.0
-uvicorn[standard]==0.49.0
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+# Held at 0.28.x: supabase 2.34.1 and all its subpackages require httpx<0.29
+# (checked on PyPI 2026-12-01). Raise it when supabase lifts that cap.
 httpx==0.28.1
-supabase==2.31.0
-python-multipart==0.0.20
+supabase==2.34.1
+python-multipart==0.0.34

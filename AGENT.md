@@ -25,25 +25,29 @@ python3 -m py_compile routes/deletes.py
 python3 -m py_compile routes/export.py
 python3 -m py_compile routes/supabase.py
 node --check static/app.js
+node --check static/features.js
+python -m unittest discover -s tests -v
 ```
 
 ## File Locations
 
 - `app.py` — FastAPI backend (auth, proxy, routes, pagination); mounts sync_router and trash_router; event loop safe (to_thread for static file reads)
 - `routes/__init__.py` — Package marker
-- `routes/supabase.py` — Supabase client initialization (optional integration); lazy-init with anon and admin clients
+- `routes/honcho.py` — Shared Honcho API client (`HONCHO_API_PREFIX`), pagination helper, and path traversal validation
+- `routes/supabase.py` — Supabase client initialization (optional integration); dynamic env reads with anon and admin clients
 - `routes/security.py` — Security middleware (rate limiting, RBAC auth, Supabase JWT auth, request logging, shared user cache)
 - `routes/settings.py` — Settings API (read/write `.env`, restart containers, audit logging, user management); also contains `sync_router` (`/api/sync/*`) for manual sync trigger and queue status
 - `routes/deletes.py` — Soft-delete registry (Supabase or JSON file storage)
 - `routes/export.py` — Export/Import API, workspace merge, trash endpoints (`trash_router`), hard-delete for conclusions/messages
 - `schema/supabase.sql` — SQL schema for Supabase tables (soft_deletes, notifications, audit_logs)
 - `data/deleted.json` — Soft-deleted resource IDs (auto-created, used when Supabase not configured)
-- `data/notifications.json` — Recent notifications (auto-created, used when Supabase not configured)
 - `data/trash/conclusions.json` — Trashed conclusions (auto-created)
-- `static/app.js` — All frontend logic (7 tab modules, Modal, App, notifications, sync indicator, 429 handling, credentials UI, trash UI)
+- `static/app.js` — Core frontend, original tabs, peer cards, settings, and shared helpers
+- `static/features.js` — Dreams, Search, Configuration and session peer controls
+- `tests/test_smoke.py` — Backend routing, settings and smoke regression tests
 - `static/style.css` — Dark theme CSS (colorblind-friendly sync indicator, sidebar flex layout; sections expand to fill space, no internal scrollbars)
 - `static/index.html` — SPA shell with sidebar nav (Logs renamed to Honcho Logs), sync indicator pinned to bottom, and auth section
-- `Dockerfile` — Python 3.12-slim, EXPOSE 5000 (built from dev repo, pushed to ghcr.io/lovethatbrandx/hombre/hombre:latest)
+- `Dockerfile` — multi-stage hardened Python 3.15 image, non-root runtime; local changes are not published upstream
 - `docker-compose.yml` — Port 5000:5000, healthcheck (also exists in `~/docker/hombre/` deployment folder)
 - `docs/API.md` — Complete API reference (all endpoints, request/response formats)
 - `docs/FEATURES.md` — Feature documentation (workspace, peers, sessions, chat, conclusions, export/import)
@@ -52,12 +56,12 @@ node --check static/app.js
 ## Conventions
 
 - All API calls go through `/api/{path}` proxy to Honcho `/v3/{path}`
-- `App.api()` is the centralized fetch helper (no body on GET/HEAD/DELETE, error parsing, `cache: 'no-store'` on all GET requests to prevent browser caching)
+- `App.api()` is the centralized fetch helper (bodies supported for DELETE; no body on GET/HEAD; handles 204 responses and uses `cache: 'no-store'`)
 - XSS prevention: always use `App.escapeHtml()` / `App.escapeAttr()` in templates
 - Event delegation pattern for click handlers (no inline onclick)
 - Modal utility: `Modal.show()`, `Modal.confirm()`, `Modal.close()`
 - Toast notifications: `App.toast(message, type)` for user feedback
-- Tabs: `OverviewTab`, `PeersTab`, `SessionsTab`, `ChatTab`, `ConclusionsTab`, `MessagesTab`, `SettingsTab`
+- Tabs: `OverviewTab`, `PeersTab`, `SessionsTab`, `ChatTab`, `ConclusionsTab`, `MessagesTab`, `DreamsTab`, `SearchTab`, `ConfigTab`, `SettingsTab`, `LogsTab`
 - Each tab fetches its own data directly from the API (no shared state dependency)
 - OverviewTab fetches peers/sessions/conclusions independently on render
 - All synchronous I/O (filesystem, supabase-py, httpx) wrapped in `asyncio.to_thread()` to prevent event loop blocking
@@ -67,7 +71,7 @@ node --check static/app.js
 
 ## Honcho API Notes
 
-- Peer card endpoint: `GET /v3/workspaces/{wid}/peers/{pid}/card` (GET only, not POST)
+- Peer card endpoint: `GET` and `PUT /v3/workspaces/{wid}/peers/{pid}/card`; optional `target` query parameter selects the observed peer.
 - Chat endpoint: `POST /v3/workspaces/{wid}/peers/{pid}/chat` — queries a peer's representation using natural language; supports `reasoning_level` (minimal/low/medium/high/max) and `stream: true` for SSE
 - Summaries endpoint: `GET /v3/workspaces/{wid}/sessions/{sid}/summaries` (GET only)
 - Schedule dream: `POST /v3/workspaces/{wid}/schedule_dream` — triggers a sync/dream cycle; requires `observer` (peer ID) and `dream_type` in body
@@ -101,15 +105,17 @@ node --check static/app.js
 - `POST /api/soft-delete/restore` — Restore a deleted resource
 
 ### Pagination Helpers (`app.py`)
+- `POST /api/workspaces/{wid}/sessions/list/all` — Fetch ALL sessions (paginated, up to 5000)
 - `POST /api/workspaces/{wid}/conclusions/list/all` — Fetch ALL conclusions (paginated, up to 5000)
 - `POST /api/workspaces/{wid}/sessions/{sid}/messages/list/all` — Fetch ALL messages (paginated, up to 5000)
 
-### Notifications (`routes/notifications.py`)
-- `GET /api/notifications` — Get active notifications (optional `?type=`, `?workspace_id=`)
-- `POST /api/notifications/dismiss` — Dismiss a notification (body: `{id}`)
+### Honcho Introspection & Logs (`app.py`)
+- `GET /api/honcho/capabilities` — Introspect Honcho `/openapi.json` (cached 5m, non-fatal)
+- `GET /api/honcho/containers` — List Honcho container statuses
+- `GET /api/honcho/logs/{container}` — Stream container logs via SSE
 
 ### Export/Import (`routes/export.py`)
-- `POST /api/export/workspace/{wid}` — Export entire workspace (peers, sessions, conclusions, messages)
+- `POST /api/export/workspace/{wid}` — Export first pages of peers, sessions, conclusions and messages; not a complete backup
 - `POST /api/export/peer/{wid}/{pid}` — Export single peer's data (info, representation, card, conclusions)
 - `POST /api/export/conclusions/{wid}` — Export all conclusions for workspace
 - `POST /api/export/import/workspace` — Upload JSON export file for preview and conflict detection (multipart form)
@@ -178,7 +184,7 @@ node --check static/app.js
 | `/api/peers/*` | 30 req/min |
 | `/api/sessions/*` | 30 req/min |
 | `/api/messages/*` | 30 req/min |
-| `/api/chat` | 5 req/min |
+| `/api/chat` or `/api/workspaces/{wid}/peers/{pid}/chat` | 5 req/min |
 | Everything else | 60 req/min |
 
 - Returns `429 Too Many Requests` with `Retry-After` header

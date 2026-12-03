@@ -2,8 +2,6 @@
 
 Complete API reference for the Hombre dashboard — a web-based GUI for the Honcho AI memory server.
 
-Hihi! This documentation is thorough because I care about your developer experience. I prepared a 47-page document... just kidding, but this is pretty close. Everything is going to be okay!
-
 ---
 
 ## Table of Contents
@@ -23,7 +21,11 @@ Hihi! This documentation is thorough because I care about your developer experie
 
 All API endpoints are served from the Hombre server, defaulting to `http://localhost:5000`.
 
-All proxied Honcho endpoints are available under `/api/` which maps to the Honcho server's `/v3/` prefix.
+Proxied Honcho endpoints are available under `/api/` and map to the Honcho server's `/v3/` prefix. Query parameters such as `target`, `page`, and `size` are forwarded. Dedicated Hombre routes may intercept particular paths.
+
+`POST /api/sync/trigger` accepts `workspace_id`, optional `observer` and `observed`, `dream_type` (`omni` or `card_refresh`), and optional `rebuild`. The response indicates that scheduling was accepted, not that the dream completed. `GET /api/sync/status/{workspace_id}` returns Honcho queue work-unit counts. Peer-card GET and PUT requests accept `?target=<observed-peer>`.
+
+`GET /api/settings/read` does not return API keys, database connection strings or cache connection strings. Provider key fields are write-only; empty values are rejected by the server.
 
 ---
 
@@ -45,22 +47,13 @@ The `/api/health` endpoint and `/static/` files are always accessible without au
 
 ### `GET /api/health`
 
-Check Hombre and Honcho server connectivity.
+Check Hombre process liveness. This endpoint does not check Honcho connectivity.
 
 **Response:**
 
 ```json
 {
   "status": "ok"
-}
-```
-
-**Error Response (Honcho unreachable):**
-
-```json
-{
-  "status": "error",
-  "reason": "upstream_unreachable"
 }
 ```
 
@@ -72,37 +65,7 @@ Manage Honcho server configuration (`.env` file).
 
 ### `GET /api/settings/read`
 
-Read all Honcho configuration settings.
-
-**Response:**
-
-```json
-{
-  "env_path": "/path/to/.env",
-  "sections": {
-    "llm": {
-      "LLM_OPENAI_API_KEY": "sk-..."
-    },
-    "embeddings": {
-      "EMBEDDING_MODEL_CONFIG__MODEL": "...",
-      "EMBEDDING_MODEL_CONFIG__OVERRIDES__BASE_URL": "...",
-      "EMBEDDING_MODEL_CONFIG__TRANSPORT": "...",
-      "EMBEDDING_VECTOR_DIMENSIONS": "1536"
-    },
-    "deriver": { ... },
-    "dialectic": {
-      "minimal": { ... },
-      "low": { ... },
-      "medium": { ... },
-      "high": { ... },
-      "max": { ... }
-    },
-    "summary": { ... },
-    "dream": { ... },
-    "advanced": { ... }
-  }
-}
-```
+Read selected values from the configured Honcho environment file. The response contains `env_path` and `sections`: `llm`, `memory`, `embeddings`, `deriver`, `dialectic`, `summary`, `dream`, and `advanced`. Provider key values and database/cache connection strings are returned as empty strings rather than secrets. The dialectic section exposes virtual keys representing the minimal level; writes to those virtual keys are broadcast to all five levels.
 
 **Errors:**
 
@@ -149,27 +112,35 @@ Only keys in the `WRITABLE_KEYS` allowlist can be modified. See `routes/settings
 
 ### `POST /api/settings/backup`
 
-Create a backup of the current `.env` file (saved as `.env.bak`).
+Create a backup of the current `.env` file in `HOMBRE_BACKUP_DIR` (e.g., `/app/data/backups/.env.bak`).
 
 **Response:**
 
 ```json
 {
-  "status": "backed up"
+  "status": "backed up",
+  "backup_path": "/app/data/backups/.env.bak"
 }
 ```
 
 ---
 
+### `GET /api/settings/backups`
+
+List available `.bak` files in `HOMBRE_BACKUP_DIR`.
+
+---
+
 ### `POST /api/settings/restore`
 
-Restore the `.env` file from the backup (`.env.bak`).
+Restore the `.env` file from `HOMBRE_BACKUP_DIR` (defaults to `<env_name>.bak`, or pass `{"filename": "..."}`).
 
 **Response:**
 
 ```json
 {
-  "status": "restored"
+  "status": "restored",
+  "file": ".env.bak"
 }
 ```
 
@@ -207,7 +178,7 @@ Export workspace data to a portable JSON format, or import from that format.
 
 #### `POST /api/export/workspace/{wid}`
 
-Export entire workspace: all peers, sessions, conclusions, and messages.
+Export all pages of peers, sessions, conclusions, and messages returned by Honcho.
 
 **Path Parameters:**
 
@@ -308,7 +279,7 @@ Export all conclusions for a workspace.
 
 ### Import Endpoints
 
-#### `POST /api/import/workspace`
+#### `POST /api/export/import/workspace`
 
 Upload a JSON export file and get an import preview with conflict information.
 
@@ -350,7 +321,7 @@ Content-Type: multipart/form-data
 
 ---
 
-#### `POST /api/import/confirm`
+#### `POST /api/export/import/confirm`
 
 Confirm and execute an import with conflict resolution.
 
@@ -432,14 +403,14 @@ These are Honcho API endpoints available through the proxy:
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/api/workspaces/list` | List all workspaces |
-| POST | `/api/workspaces/create` | Create a workspace (`{"id": "..."}`) |
+| POST | `/api/workspaces` | Create a workspace (`{"id": "..."}`) |
 | DELETE | `/api/workspaces/{wid}` | Delete a workspace |
 | POST | `/api/workspaces/{wid}/peers/list` | List peers in workspace |
-| POST | `/api/workspaces/{wid}/peers/create` | Create a peer (`{"id": "..."}`) |
+| POST | `/api/workspaces/{wid}/peers` | Create a peer (`{"id": "..."}`) |
 | POST | `/api/workspaces/{wid}/peers/{pid}/representation` | Get peer representation |
 | GET | `/api/workspaces/{wid}/peers/{pid}/card` | Get peer card |
 | POST | `/api/workspaces/{wid}/sessions/list` | List sessions |
-| POST | `/api/workspaces/{wid}/sessions/create` | Create a session (`{"id": "..."}`) |
+| POST | `/api/workspaces/{wid}/sessions` | Create a session (`{"id": "..."}`) |
 | DELETE | `/api/workspaces/{wid}/sessions/{sid}` | Delete a session |
 | POST | `/api/workspaces/{wid}/sessions/{sid}/messages/list` | List messages in session |
 | GET | `/api/workspaces/{wid}/sessions/{sid}/summaries` | Get session summaries |
@@ -528,8 +499,33 @@ data: [DONE]
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HONCHO_URL` | `http://localhost:8000` | Honcho server URL |
+| `HONCHO_API_PREFIX` | `/v3` | Honcho API version prefix |
 | `HONCHO_API_KEY` | `""` | API key for Honcho authentication |
 | `HONCHO_ENV_PATH` | `""` | Path to Honcho `.env` file (enables Settings tab) |
 | `HONCHO_COMPOSE_DIR` | `""` | Path to Docker Compose directory (enables Restart) |
+| `HONCHO_API_CONTAINER` | `honcho-api-1` | Honcho API container name for log streaming |
+| `HONCHO_DERIVER_CONTAINER` | `honcho-deriver-1` | Honcho deriver container name for log streaming |
 | `DASHBOARD_USER` | `""` | Basic auth username (empty = no auth) |
 | `DASHBOARD_PASSWORD` | `""` | Basic auth password (empty = no auth) |
+| `DASHBOARD_ROLE` | `admin` | Single-user role (`admin`, `editor`, `viewer`) |
+| `DASHBOARD_USERS` | `""` | Multi-user config (`user1:pass1:admin,...`) |
+| `HOMBRE_ENV_PATH` | `.env` | Path to Hombre's own `.env` file |
+| `HOMBRE_DATA_DIR` | `data` | Directory for soft-deletes and trash |
+| `HOMBRE_BACKUP_DIR` | `/app/data/backups` | Directory for `.env` backups |
+| `HOMBRE_LOG_DIR` | `logs` | Directory for `access.log` and `audit.log` |
+| `SUPABASE_URL` | `""` | Optional Supabase project URL |
+| `SUPABASE_KEY` | `""` | Optional Supabase anon key |
+| `SUPABASE_SERVICE_KEY` | `""` | Optional Supabase service role key |
+
+---
+
+## Additional Hombre Endpoints
+
+- **Auth (`/api/auth/*`)**: `GET /api/auth/status`, `POST /api/auth/login`, `POST /api/auth/magic-link`, `POST /api/auth/logout`
+- **Sync (`/api/sync/*`)**: `POST /api/sync/trigger`, `GET /api/sync/status/{wid}`
+- **Settings (`/api/settings/*`)**: `GET /api/settings/users`, `POST /api/settings/users`, `GET /api/settings/supabase`, `POST /api/settings/supabase`
+- **Soft Delete (`/api/soft-delete/*`)**: `POST /api/soft-delete`, `POST /api/soft-delete/check`, `GET /api/soft-delete/list`, `POST /api/soft-delete/restore`
+- **Trash (`/api/trash/*`)**: `GET /api/trash/conclusions`, `POST /api/trash/conclusions/{cid}/restore`, `DELETE /api/trash/conclusions/{cid}`
+- **Workspace Merge**: `POST /api/workspaces/merge/preview`, `POST /api/workspaces/merge`
+- **Pagination Helpers**: `POST /api/workspaces/{wid}/sessions/list/all`, `POST /api/workspaces/{wid}/conclusions/list/all`, `POST /api/workspaces/{wid}/sessions/{sid}/messages/list/all`
+- **Honcho Introspection & Logs**: `GET /api/honcho/capabilities`, `GET /api/honcho/containers`, `GET /api/honcho/logs/{container}`

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import logging
 import os
@@ -26,11 +27,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from fastapi import Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
-from routes.supabase import get_admin_client, is_configured as supabase_configured
+from routes.supabase import get_admin_client, get_client, is_configured as supabase_configured
 
 log = logging.getLogger("hombre")
 
@@ -63,9 +65,50 @@ RATE_LIMITS: list[tuple[int, str]] = [
     (30,  "/api/messages/"),
     (5,   "/api/chat"),         # chat endpoint (expensive)
 ]
+_CHAT_PATH_RE = re.compile(r"^/api/workspaces/[^/]+/peers/[^/]+/chat$")
 DEFAULT_RATE_LIMIT = 60  # requests/minute for unlisted endpoints
 
 RATE_LIMIT_WINDOW = 60  # seconds
+
+_PUBLIC_PATHS = {
+    "/api/health",
+    "/api/auth/status",
+    "/api/auth/login",
+    "/api/auth/magic-link",
+    "/api/auth/logout",
+    "/",
+}
+
+
+def _is_public_path(path: str) -> bool:
+    return path.startswith("/static") or path in _PUBLIC_PATHS
+
+
+_SETTINGS_METHODS = {"POST", "PUT", "DELETE"}
+_DELETE_PATTERNS = [
+    re.compile(r"^/api/workspaces/[^/]+$"),
+    re.compile(r"^/api/workspaces/[^/]+/sessions/[^/]+$"),
+]
+
+
+def infer_permission(request: Request) -> str:
+    """Infer the required RBAC permission for a request."""
+    path = request.url.path
+    method = request.method
+
+    if path.startswith("/api/settings/") and method in _SETTINGS_METHODS:
+        return "settings"
+
+    if method == "DELETE":
+        for pat in _DELETE_PATTERNS:
+            if pat.match(path):
+                return "delete"
+        return "delete"
+
+    if method in {"POST", "PUT"}:
+        return "write"
+
+    return "read"
 
 
 # ---------------------------------------------------------------------------
@@ -79,22 +122,33 @@ class RateLimiter:
         self._requests: dict[str, list[float]] = defaultdict(list)
 
     def _client_key(self, request: Request) -> str:
-        """Build a per-client rate-limit key from IP + user."""
+        """Build a per-client rate-limit key from IP + hashed auth header."""
         ip = request.client.host if request.client else "unknown"
         auth = request.headers.get("authorization", "")
-        return f"{ip}:{auth[:20]}"
+        auth_hash = hashlib.sha256(auth.encode("utf-8")).hexdigest()[:16] if auth else "anon"
+        return f"{ip}:{auth_hash}"
 
     def is_allowed(self, key: str, limit: int, window: int = RATE_LIMIT_WINDOW) -> bool:
         now = time.time()
-        # Evict expired entries
+        # Evict expired entries for this key
         self._requests[key] = [t for t in self._requests[key] if now - t < window]
+        # Prune stale keys periodically to bound memory
+        if len(self._requests) > 1000:
+            stale = [
+                k for k, ts in self._requests.items()
+                if k != key and not any(now - t < window for t in ts)
+            ]
+            for k in stale:
+                del self._requests[k]
         if len(self._requests[key]) >= limit:
             return False
         self._requests[key].append(now)
         return True
 
     def get_limit(self, path: str) -> tuple[int, str]:
-        """Return (limit, prefix) for the first matching rule."""
+        """Return (limit, prefix) for the matching rule."""
+        if _CHAT_PATH_RE.match(path) or path.startswith("/api/chat"):
+            return 5, "/api/chat"
         for limit, prefix in RATE_LIMITS:
             if path.startswith(prefix):
                 return limit, prefix
@@ -227,12 +281,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.limiter = RateLimiter()
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        # Skip health and static
-        if request.url.path.startswith("/static") or request.url.path == "/api/health":
+        # Skip health, static, and auth status
+        if request.url.path.startswith("/static") or request.url.path in {"/api/health", "/api/auth/status"}:
             return await call_next(request)
 
         limit, prefix = self.limiter.get_limit(request.url.path)
-        key = self.limiter._client_key(request)
+        key = f"{self.limiter._client_key(request)}:{prefix}"
 
         if not self.limiter.is_allowed(key, limit):
             retry = self.limiter.retry_after(key)
@@ -337,43 +391,24 @@ class RoleBasedAuthMiddleware(BaseHTTPMiddleware):
 
     def _infer_permission(self, request: Request) -> str:
         """Infer the required permission for this request."""
-        path = request.url.path
-        method = request.method
-
-        # Settings endpoints
-        if path.startswith("/api/settings/") and method in self._SETTINGS_METHODS:
-            return "settings"
-
-        # Delete operations
-        if method == "DELETE":
-            for pat in self._DELETE_PATTERNS:
-                if pat.match(path):
-                    return "delete"
-            # Generic DELETE fallback
-            return "delete"
-
-        # Write operations (POST/PUT)
-        if method in {"POST", "PUT"}:
-            return "write"
-
-        # GET, HEAD → read
-        return "read"
+        return infer_permission(request)
 
     def _has_permission(self, permissions: set[str], required: str) -> bool:
         return required in permissions
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        # Skip health, static, auth status, and index
-        if (
-            request.url.path.startswith("/static")
-            or request.url.path == "/api/health"
-            or request.url.path == "/api/auth/status"
-            or request.url.path == "/"
-        ):
+        # Skip health, static, auth routes, and index
+        if _is_public_path(request.url.path):
             return await call_next(request)
 
-        # No users configured → open access
+        # Already authenticated & authorized by SupabaseAuthMiddleware
+        if getattr(request.state, "auth_method", None) == "supabase":
+            return await call_next(request)
+
+        # No Basic Auth users configured
         if not self.users:
+            if supabase_configured():
+                return self._401
             request.state.user = ""
             request.state.role = ""
             request.state.permissions = ROLE_PERMISSIONS["viewer"]
@@ -469,13 +504,8 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
         if not supabase_configured():
             return await call_next(request)
 
-        # Skip health, static, auth status, and index
-        if (
-            request.url.path.startswith("/static")
-            or request.url.path == "/api/health"
-            or request.url.path == "/api/auth/status"
-            or request.url.path == "/"
-        ):
+        # Skip health, static, auth routes, and index
+        if _is_public_path(request.url.path):
             return await call_next(request)
 
         # Get Authorization header
@@ -485,10 +515,10 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
         if auth.startswith("Bearer "):
             token = auth[7:]
             try:
-                client = get_admin_client()
+                client = get_admin_client() or get_client()
                 if not client:
                     log.warning("Supabase client not available for auth")
-                    return await call_next(request)
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
 
                 # CRITICAL FIX: supabase-py's auth.get_user() is a synchronous
                 # HTTP call that blocks the entire asyncio event loop. Wrap it
@@ -496,12 +526,25 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
                 # still be served.
                 user = await asyncio.to_thread(client.auth.get_user, token)
                 if user and user.user:
+                    role = self._get_role(user.user)
+                    permissions = self._ROLE_MAP.get(role, ROLE_PERMISSIONS["viewer"])
                     request.state.user = user.user.email or user.user.id or "supabase_user"
-                    request.state.role = self._get_role(user.user)
-                    request.state.permissions = self._ROLE_MAP.get(
-                        request.state.role, ROLE_PERMISSIONS["viewer"]
-                    )
-                    log.debug("Supabase auth: user=%s role=%s", request.state.user, request.state.role)
+                    request.state.role = role
+                    request.state.permissions = permissions
+                    request.state.auth_method = "supabase"
+
+                    required = infer_permission(request)
+                    if required not in permissions:
+                        log.warning(
+                            "Access denied (Supabase): user=%s role=%s required=%s path=%s",
+                            request.state.user, role, required, request.url.path,
+                        )
+                        return JSONResponse(
+                            {"error": "forbidden", "required_permission": required},
+                            status_code=403,
+                        )
+
+                    log.debug("Supabase auth: user=%s role=%s", request.state.user, role)
                     return await call_next(request)
                 else:
                     log.warning("Supabase auth: no user returned")
@@ -521,3 +564,92 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
         if role not in self._ROLE_MAP:
             role = "viewer"
         return role
+
+
+# ---------------------------------------------------------------------------
+# Supabase Auth Router
+# ---------------------------------------------------------------------------
+
+auth_router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class MagicLinkRequest(BaseModel):
+    email: str
+
+
+@auth_router.post("/login")
+async def auth_login(req: LoginRequest):
+    """Authenticate a user with Supabase email and password."""
+    if not supabase_configured():
+        raise HTTPException(status_code=503, detail="supabase_not_configured")
+    client = get_client()
+    if not client:
+        raise HTTPException(status_code=503, detail="supabase_client_unavailable")
+
+    try:
+        resp = await asyncio.to_thread(
+            client.auth.sign_in_with_password,
+            {"email": req.email.strip(), "password": req.password},
+        )
+    except Exception as e:
+        log.warning("Supabase login failed for %s: %s", req.email, e)
+        raise HTTPException(status_code=401, detail="invalid_credentials")
+
+    session = getattr(resp, "session", None)
+    user = getattr(resp, "user", None)
+    token = getattr(session, "access_token", None) if session else None
+    if not token or not user:
+        raise HTTPException(status_code=401, detail="invalid_credentials")
+
+    metadata = getattr(user, "user_metadata", {}) or {}
+    role = metadata.get("role", "viewer")
+    if role not in ROLE_PERMISSIONS:
+        role = "viewer"
+
+    return {
+        "token": token,
+        "user": {
+            "id": getattr(user, "id", ""),
+            "email": getattr(user, "email", req.email),
+            "role": role,
+        },
+    }
+
+
+@auth_router.post("/magic-link")
+async def auth_magic_link(req: MagicLinkRequest):
+    """Send a Supabase magic link / OTP email."""
+    if not supabase_configured():
+        raise HTTPException(status_code=503, detail="supabase_not_configured")
+    client = get_client()
+    if not client:
+        raise HTTPException(status_code=503, detail="supabase_client_unavailable")
+
+    try:
+        await asyncio.to_thread(
+            client.auth.sign_in_with_otp,
+            {"email": req.email.strip()},
+        )
+    except Exception as e:
+        log.warning("Supabase magic-link failed for %s: %s", req.email, e)
+        raise HTTPException(status_code=400, detail="magic_link_failed")
+
+    return {"status": "ok"}
+
+
+@auth_router.post("/logout")
+async def auth_logout():
+    """Sign out of the Supabase client session (stateless JWTs are cleared client-side)."""
+    if supabase_configured():
+        client = get_client()
+        if client:
+            try:
+                await asyncio.to_thread(client.auth.sign_out)
+            except Exception as e:
+                log.debug("Supabase sign_out ignored: %s", e)
+    return {"status": "ok"}

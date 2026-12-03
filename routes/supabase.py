@@ -3,30 +3,38 @@ Supabase client module for Hombre.
 
 Provides lazy-initialized clients with anon and service role keys.
 If Supabase isn't configured, everything falls back to file-based storage.
-
-I sold my soul to Satan for this integration. Worst trade ever.
 """
 
-import os
 import logging
-from typing import Optional, Any
+import os
 
 log = logging.getLogger("hombre")
-
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")  # anon/public key
-SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")  # service role key
 
 _client = None
 _admin_client = None
 
 
+def _get_url() -> str:
+    return os.environ.get("SUPABASE_URL", "").strip()
+
+
+def _get_key() -> str:
+    return os.environ.get("SUPABASE_KEY", "").strip()
+
+
+def _get_service_key() -> str:
+    return os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+
+
 def get_client():
     """Get the Supabase client (anon key)."""
     global _client
-    if _client is None and SUPABASE_URL and SUPABASE_KEY:
+    url = _get_url()
+    key = _get_key()
+    if _client is None and url and key:
         from supabase import create_client
-        _client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+        _client = create_client(url, key)
         log.info("Supabase anon client initialized")
     return _client
 
@@ -34,24 +42,27 @@ def get_client():
 def get_admin_client():
     """Get the Supabase admin client (service key)."""
     global _admin_client
-    if _admin_client is None and SUPABASE_URL and SUPABASE_SERVICE_KEY:
+    url = _get_url()
+    service_key = _get_service_key()
+    if _admin_client is None and url and service_key:
         from supabase import create_client
-        _admin_client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+
+        _admin_client = create_client(url, service_key)
         log.info("Supabase admin client initialized")
     return _admin_client
 
 
-def is_configured():
+def is_configured() -> bool:
     """Check if Supabase is configured."""
-    return bool(SUPABASE_URL and SUPABASE_KEY)
+    return bool(_get_url() and _get_key())
 
 
-def is_admin_configured():
+def is_admin_configured() -> bool:
     """Check if Supabase admin (service key) is configured."""
-    return bool(SUPABASE_URL and SUPABASE_SERVICE_KEY)
+    return bool(_get_url() and _get_service_key())
 
 
-def reset_clients():
+def reset_clients() -> None:
     """Reset clients (for testing or reconfiguration)."""
     global _client, _admin_client
     _client = None
