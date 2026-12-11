@@ -138,6 +138,69 @@ class SecurityTestCase(unittest.TestCase):
         self.assertEqual(self.client.delete("/api/workspaces/w", headers=_basic_header("adm", "pw")).status_code, 200)
         self.assertEqual(self.client.get("/api/settings/users", headers=_basic_header("adm", "pw")).status_code, 200)
 
+    def test_infer_permission_table(self):
+        # Honcho v3 reads with POST: lists, search, chat and representation need only "read".
+        cases = [
+            ("POST", "/api/workspaces/list", "read"),
+            ("POST", "/api/workspaces/w/peers/list", "read"),
+            ("POST", "/api/workspaces/w/sessions/list", "read"),
+            ("POST", "/api/workspaces/w/sessions/list/all", "read"),
+            ("POST", "/api/workspaces/w/conclusions/list", "read"),
+            ("POST", "/api/workspaces/w/conclusions/list/all", "read"),
+            ("POST", "/api/workspaces/w/dreams/list", "read"),
+            ("POST", "/api/workspaces/w/sessions/s/messages/list", "read"),
+            ("POST", "/api/workspaces/w/sessions/s/messages/list/all", "read"),
+            ("POST", "/api/workspaces/w/conclusions/query", "read"),
+            ("POST", "/api/workspaces/w/search", "read"),
+            ("POST", "/api/workspaces/w/peers/p/search", "read"),
+            ("POST", "/api/workspaces/w/peers/p/representation", "read"),
+            ("POST", "/api/workspaces/w/peers/p/chat", "read"),
+            ("POST", "/api/workspaces/merge/preview", "read"),
+            ("POST", "/api/soft-delete/check", "read"),
+            ("POST", "/api/export/workspace/w", "export"),
+            ("POST", "/api/export/peer/w/p", "export"),
+            ("POST", "/api/export/conclusions/w", "export"),
+            ("POST", "/api/export/import/workspace", "import"),
+            ("POST", "/api/export/import/confirm", "import"),
+            # Writes stay writes.
+            ("POST", "/api/workspaces", "write"),
+            ("POST", "/api/workspaces/w/peers", "write"),
+            ("POST", "/api/workspaces/w/sessions", "write"),
+            ("POST", "/api/workspaces/w/sessions/s/messages", "write"),
+            ("POST", "/api/workspaces/w/conclusions", "write"),
+            ("POST", "/api/workspaces/w/schedule_dream", "write"),
+            ("POST", "/api/workspaces/merge", "write"),
+            ("POST", "/api/workspaces/w/peers/list/extra", "write"),
+            ("PUT", "/api/workspaces/w/peers/p/card", "write"),
+            ("POST", "/api/trash/conclusions/c/restore", "write"),
+            ("POST", "/api/sync/trigger", "write"),
+            ("DELETE", "/api/workspaces/w/conclusions/c", "delete"),
+            ("POST", "/api/settings/write", "settings"),
+            ("GET", "/api/workspaces/w/peers/p/card", "read"),
+        ]
+        for method, path, want in cases:
+            req = SimpleNamespace(method=method, url=SimpleNamespace(path=path))
+            self.assertEqual(sec_mod.infer_permission(req), want, f"{method} {path}")
+
+    def test_viewer_can_browse_and_export_but_not_write_or_import(self):
+        sec_mod._users_cache.update({
+            "vwr": {"password": "pw", "role": "viewer"},
+            "edt": {"password": "pw", "role": "editor"},
+        })
+        v = _basic_header("vwr", "pw")
+        for path in ("/api/workspaces/list", "/api/workspaces/w/peers/list", "/api/workspaces/w/sessions/s/messages/list",
+                     "/api/workspaces/w/peers/p/representation", "/api/workspaces/w/conclusions/query"):
+            self.assertEqual(self.client.post(path, json={}, headers=v).status_code, 200, path)
+        self.assertEqual(self.client.post("/api/workspaces/w/peers/p/chat", json={"query": "q"}, headers=v).status_code, 200)
+        self.assertEqual(self.client.post("/api/export/workspace/w", headers=v).status_code, 200)
+        self.assertEqual(self.client.post("/api/workspaces/w/peers", json={"id": "p"}, headers=v).status_code, 403)
+        self.assertEqual(self.client.post("/api/workspaces/w/schedule_dream", json={}, headers=v).status_code, 403)
+        self.assertEqual(self.client.post("/api/sync/trigger", json={"workspace_id": "w"}, headers=v).status_code, 403)
+        # Import needs the "import" permission, which only admins hold.
+        r = self.client.post("/api/export/import/confirm", json={"workspace_id": "w", "data": {}}, headers=_basic_header("edt", "pw"))
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json().get("required_permission"), "import")
+
     def test_supabase_jwt_enforces_rbac_and_coexists_with_basic_auth(self):
         os.environ["SUPABASE_URL"] = "http://supa.test"
         os.environ["SUPABASE_KEY"] = "anon-key"

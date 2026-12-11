@@ -138,7 +138,7 @@ python3 app.py
 
 - **Basic Auth** — Set `DASHBOARD_USER`/`DASHBOARD_PASSWORD` or `DASHBOARD_USERS`. Without auth configured, Hombre runs in open-access mode with a startup warning.
 - **Supabase Auth** — Set `SUPABASE_URL`, `SUPABASE_KEY`, and `SUPABASE_SERVICE_KEY` for email/password login, magic links, and JWT RBAC.
-- **Role-Based Access** — `admin` (full access), `editor` (create/edit/read), `viewer` (read/export), enforced across both Basic Auth and Supabase JWTs.
+- **Role-Based Access** — `admin` (full access, including import), `editor` (create/edit/read/export), `viewer` (read, chat, and export), enforced across both Basic Auth and Supabase JWTs. Honcho v3 reads with `POST` (lists, search, chat, representation), so those count as reads, not writes.
 - **Rate Limiting** — Per-rule in-memory sliding window returning HTTP `429` with `Retry-After` (`/api/settings/` 30/min, `/api/workspaces/` 120/min, `/api/workspaces/{wid}/peers/{pid}/chat` 5/min, default 60/min).
 - **Logging** — API requests logged to `logs/access.log` (5 MB rotation); settings/sync events logged to `logs/audit.log` (plus Supabase when configured).
 - **Hardening** — Path traversal validation, `WRITABLE_KEYS` allowlist, CSP/HSTS/nosniff/DENY headers, and non-root read-only container support.
@@ -246,6 +246,14 @@ hombre/
 ```
 
 ## Recent Updates
+
+### 2026.12.11 — Dependency Updates, Chat Error Handling, Trash Restore & Viewer Role
+
+- **Dependencies** — FastAPI 0.165.0 → 0.167.0 and Uvicorn 0.55.0 → 0.56.0. `httpx` stays at 0.28.1 (`supabase` 2.34.1 still requires `<0.29`).
+- **Chat errors** — `POST /api/workspaces/{wid}/peers/{pid}/chat` now opens the Honcho stream before replying: Honcho unreachable returns `502`, a timeout `504`, a Honcho `5xx` a masked `upstream_error`, and a Honcho `4xx` passes through. Previously these were a `200` with an empty or error body. A malformed JSON body returns `400 invalid_json` instead of `502`.
+- **Shared Honcho client keeps no cookies** — a cookie set by Honcho (or a proxy in front of it) is no longer replayed on later requests from other users.
+- **Trash restore works on Honcho v3.7/v3.8** — restore sends `{"conclusions": [...]}` with only the writable fields; it previously failed with `422`. The response includes `new_conclusion_id`.
+- **Viewer role is usable** — viewers can list, search, chat, and export (all `POST` in Honcho v3); writes, deletes, dreams, and restores stay blocked. Import now requires the `import` permission (admin only), as the role table always stated.
 
 ### 2026.12.02 — Security Hardening, Forward-Compatibility & Local Compose
 
