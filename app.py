@@ -10,6 +10,7 @@ import httpx
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 from routes.honcho import (
     VALID_ID,
@@ -251,6 +252,9 @@ async def chat_stream(wid: str, pid: str, request: Request):
         event_gen(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        # Also close upstream if the client leaves before the first chunk,
+        # when event_gen never starts and its finally never runs.
+        background=BackgroundTask(resp.aclose),
     )
 
 
