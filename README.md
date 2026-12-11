@@ -237,9 +237,9 @@ hombre/
 │   ├── DEPLOYMENT.md           # Deployment guide
 │   └── updating.md             # Hardened image, CVEs, and update process
 ├── .github/
-│   ├── dependabot.yml
 │   └── workflows/image.yml
 ├── .dockerignore
+├── renovate.json5          # Renovate dependency update rules
 ├── requirements.txt
 ├── Dockerfile
 └── docker-compose.yml

@@ -1,0 +1,63 @@
+// Renovate rules for hombre, following abacus: one grouped PR per
+// ecosystem each week, non-breaking updates merge themselves once every
+// check (tests, image build, Kody review) passes, and anything that
+// changes a release line is reviewed by hand.
+//
+// Runs from the SeaRenovate GitHub App via the batcave Renovate workflow.
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended'],
+  dependencyDashboardTitle: 'Dependency updates (Renovate)',
+  timezone: 'America/Vancouver',
+  schedule: ['before 6am on monday'],
+  prHourlyLimit: 0,
+  prConcurrentLimit: 6,
+  osvVulnerabilityAlerts: true,
+  vulnerabilityAlerts: {
+    schedule: ['at any time'],
+    labels: ['security'],
+  },
+  packageRules: [
+    {
+      description: 'One PR per ecosystem each week.',
+      matchManagers: ['pip_requirements'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'python packages',
+    },
+    {
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['minor', 'patch', 'digest'],
+      groupName: 'github actions',
+    },
+    {
+      matchManagers: ['dockerfile'],
+      matchUpdateTypes: ['patch', 'digest'],
+      groupName: 'base images',
+    },
+    {
+      description: 'Non-breaking updates merge themselves once every check passes.',
+      matchUpdateTypes: ['minor', 'patch', 'digest', 'pin', 'pinDigest'],
+      automerge: true,
+      automergeType: 'pr',
+      platformAutomerge: false,
+    },
+    {
+      description: 'A new base image release line is reviewed by hand, even when the tag change looks minor.',
+      matchManagers: ['dockerfile'],
+      matchUpdateTypes: ['major', 'minor'],
+      automerge: false,
+      labels: ['review'],
+    },
+    {
+      description: 'Major versions are reviewed by hand.',
+      matchUpdateTypes: ['major'],
+      automerge: false,
+      labels: ['review'],
+    },
+    {
+      description: 'supabase 2.34.1 and its subpackages require httpx<0.29. Lift when supabase does.',
+      matchPackageNames: ['httpx'],
+      allowedVersions: '<0.29',
+    },
+  ],
+}

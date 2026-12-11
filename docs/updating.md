@@ -33,7 +33,7 @@ The test suite uses a mocked Honcho API. It is not a substitute for testing auth
 
 `dhi.io/python:3.15` and `docker:cli` are mutable tags: a fresh build with `--pull` can pick up patched bases and a newer CLI. This means the same source can yield different images on different days. Record the resulting digest, scan it and test the exact image before deployment; retain the previous image and back up persistent data for rollback.
 
-Python dependencies in `requirements.txt` are pinned. Rebuilding does **not** update those pins. Dependabot is configured to propose updates, but its configuration and the draft GitHub Actions workflow have not been exercised on GitHub. `httpx` currently stays at 0.28.1 because Supabase 2.34.1 requires `<0.29`; revisit the constraint when Supabase supports a newer release.
+Python dependencies in `requirements.txt` are pinned. Rebuilding does **not** update those pins. Renovate (`renovate.json5`) proposes updates weekly, run by the SeaRenovate GitHub App from the batcave Renovate workflow. `httpx` currently stays at 0.28.1 because Supabase 2.34.1 requires `<0.29`; revisit the constraint when Supabase supports a newer release.
 
 The `.github/workflows/image.yml` workflow builds, tests, smoke-tests, and Trivy-scans the image on its configured events, and publishes multi-arch `ghcr.io/cannei/hombre:latest` on `main`, weekly schedule, and manual `workflow_dispatch` runs once all checks pass. GHCR packages default to private until changed in GitHub package settings. A Git sync or image watcher is not a substitute for rebuilding when a base image changes.
 
