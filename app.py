@@ -3,11 +3,12 @@ import time
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from routes.honcho import (
@@ -46,6 +47,22 @@ _capabilities_cache: tuple[float, dict] | None = None
 _CAPABILITIES_TTL = 300.0
 
 
+def build_honcho_client(headers: dict | None = None, transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
+    """The one shared client for all Honcho calls.
+
+    It is shared by every dashboard user, so it must not keep cookies: a cookie
+    Honcho (or anything in front of it) sets for one request would otherwise be
+    sent back on every later request, whoever made it.
+    """
+    return httpx.AsyncClient(
+        base_url=HONCHO_URL,
+        timeout=httpx.Timeout(30.0, connect=5.0),
+        headers=headers or {},
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+        transport=transport,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _client
@@ -64,11 +81,7 @@ async def lifespan(app: FastAPI):
     default_headers = {}
     if HONCHO_API_KEY:
         default_headers["Authorization"] = f"Bearer {HONCHO_API_KEY}"
-    _client = httpx.AsyncClient(
-        base_url=HONCHO_URL,
-        timeout=httpx.Timeout(30.0, connect=5.0),
-        headers=default_headers,
-    )
+    _client = build_honcho_client(default_headers)
     yield
     await _client.aclose()
     _client = None
@@ -191,28 +204,54 @@ async def chat_stream(wid: str, pid: str, request: Request):
 
     try:
         body = await request.json()
-        prefix = get_api_prefix()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
 
-        async def event_gen():
-            async with _client.stream(
-                "POST",
-                f"{prefix}/workspaces/{wid}/peers/{pid}/chat",
-                json=body,
-                timeout=httpx.Timeout(None, connect=5.0, read=120.0),
-            ) as resp:
-                async for chunk in resp.aiter_bytes():
-                    yield chunk
-
-        return StreamingResponse(
-            event_gen(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+    # Open the upstream stream before replying, so a failed connection or an
+    # upstream error becomes a real error status instead of an empty 200.
+    req = _client.build_request(
+        "POST",
+        f"{get_api_prefix()}/workspaces/{wid}/peers/{pid}/chat",
+        json=body,
+        timeout=httpx.Timeout(None, connect=5.0, read=120.0),
+    )
+    try:
+        resp = await _client.send(req, stream=True)
     except httpx.ConnectError:
         return JSONResponse({"error": "upstream_unreachable"}, status_code=502)
+    except httpx.TimeoutException:
+        return JSONResponse({"error": "upstream_timeout"}, status_code=504)
     except Exception as e:
         log.error("Chat stream error: %s", e)
         return JSONResponse({"error": "proxy_error"}, status_code=502)
+
+    if resp.status_code >= 400:
+        content = await resp.aread()
+        await resp.aclose()
+        if resp.status_code >= 500:
+            log.warning("Upstream error %d on chat %s/%s", resp.status_code, wid, pid)
+            return JSONResponse({"error": "upstream_error"}, status_code=resp.status_code)
+        return Response(
+            content=content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "application/json"),
+        )
+
+    async def event_gen():
+        try:
+            async for chunk in resp.aiter_bytes():
+                yield chunk
+        except httpx.HTTPError as e:
+            # Headers are already sent; all we can do is end the stream.
+            log.warning("Chat stream interrupted for %s/%s: %s", wid, pid, e)
+        finally:
+            await resp.aclose()
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/workspaces/{wid}/conclusions/list/all")
