@@ -35,7 +35,7 @@ jobs:
       - run: node --check static/app.js && node --check static/features.js
 
   # Fails (and so emails the owner) when a newer Python minor exists on dhi.io
-  # than the one in the Dockerfile. Dependabot cannot see it: the tag is built
+  # than the one in the Dockerfile. Renovate cannot see it: the tag is built
   # from an ARG.
   python-minor-available:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
