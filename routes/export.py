@@ -666,14 +666,23 @@ async def restore_trashed_conclusion(cid: str):
 
         log.info("Restoring conclusion %s to workspace %s", cid, wid)
 
-        # Post back to Honcho
-        await _honcho_request("POST", f"/workspaces/{wid}/conclusions", conclusion)
+        # Post back to Honcho. Its create endpoint (v3.7.0+) takes a batch of
+        # ConclusionCreate, and only the writable fields: the stored copy also
+        # carries server fields (id, level, created_at, ...) it rejects.
+        create = {k: conclusion.get(k) for k in ("content", "observer_id", "observed_id")}
+        missing = [k for k, v in create.items() if not v]
+        if missing:
+            raise HTTPException(status_code=422, detail=f"trashed_conclusion_missing_fields: {missing}")
+        if conclusion.get("session_id"):
+            create["session_id"] = conclusion["session_id"]
+        created = await _honcho_request("POST", f"/workspaces/{wid}/conclusions", {"conclusions": [create]})
+        new_id = created[0].get("id") if isinstance(created, list) and created and isinstance(created[0], dict) else None
 
-        # Remove from trash
+        # Remove from trash only once Honcho has it again
         trash["conclusions"].pop(idx)
         await asyncio.to_thread(_save_trash, trash)
 
-    return {"status": "restored", "conclusion_id": cid, "workspace_id": wid}
+    return {"status": "restored", "conclusion_id": cid, "new_conclusion_id": new_id, "workspace_id": wid}
 
 
 @trash_router.delete("/conclusions/{cid}")

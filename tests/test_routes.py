@@ -130,11 +130,23 @@ class RoutesTestCase(unittest.TestCase):
         r_chk2 = self.client.post("/api/soft-delete/check", json={"type": "peer", "ids": ["p1"], "workspace_id": "w1"})
         self.assertEqual(r_chk2.json()["results"], {"p1": False})
 
+    # A conclusion as Honcho v3.7/v3.8 returns it from GET /conclusions/{id}.
+    _HONCHO_CONCLUSION = {
+        "id": "c1", "content": "Likes tea", "observer_id": "alice", "observed_id": "alice",
+        "session_id": "s1", "level": "explicit", "created_at": "2026-12-01T00:00:00Z",
+        "source_ids": [], "source_message_ids": None, "times_derived": 1,
+    }
+
     def test_conclusion_trash_and_restore_round_trip(self):
+        posted = []
+
         def handler(req: httpx.Request) -> httpx.Response:
             self.calls.append((req.method, req.url.path))
             if req.method == "GET" and req.url.path.endswith("/conclusions/c1"):
-                return httpx.Response(200, json={"id": "c1", "content": "Likes tea"})
+                return httpx.Response(200, json=self._HONCHO_CONCLUSION)
+            if req.method == "POST" and req.url.path.endswith("/workspaces/w1/conclusions"):
+                posted.append(json.loads(req.content))
+                return httpx.Response(200, json=[{**self._HONCHO_CONCLUSION, "id": "c1-new"}])
             return httpx.Response(200, json={"id": "c1"})
 
         self._set_mock(handler)
@@ -147,8 +159,28 @@ class RoutesTestCase(unittest.TestCase):
 
         restored = self.client.post("/api/trash/conclusions/c1/restore")
         self.assertEqual(restored.status_code, 200)
+        self.assertEqual(restored.json()["new_conclusion_id"], "c1-new")
+        # Honcho's create endpoint takes a batch of ConclusionCreate: writable fields only.
+        self.assertEqual(posted, [{"conclusions": [{
+            "content": "Likes tea", "observer_id": "alice", "observed_id": "alice", "session_id": "s1",
+        }]}])
         listed_after = self.client.get("/api/trash/conclusions").json()
         self.assertEqual(listed_after["conclusions"], [])
+
+    def test_failed_restore_keeps_conclusion_in_trash(self):
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.method == "GET" and req.url.path.endswith("/conclusions/c1"):
+                return httpx.Response(200, json=self._HONCHO_CONCLUSION)
+            if req.method == "POST" and req.url.path.endswith("/conclusions"):
+                return httpx.Response(422, json={"detail": "nope"})
+            return httpx.Response(200, json={})
+
+        self._set_mock(handler)
+        self.assertEqual(self.client.delete("/api/workspaces/w1/conclusions/c1").status_code, 200)
+        r = self.client.post("/api/trash/conclusions/c1/restore")
+        self.assertEqual(r.status_code, 422)
+        listed = self.client.get("/api/trash/conclusions").json()
+        self.assertEqual([i["conclusion"]["id"] for i in listed["conclusions"]], ["c1"])
 
     def test_paginated_export_and_non_n1_import_confirm(self):
         def handler(req: httpx.Request) -> httpx.Response:
