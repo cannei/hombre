@@ -91,6 +91,30 @@ _DELETE_PATTERNS = [
 ]
 
 
+# Honcho v3 reads with POST (lists, search, chat, representation), so a POST is
+# not by itself a write. These POSTs change nothing and need only "read".
+_W = r"/api/workspaces/[^/]+"
+_READ_POST_PATTERNS = [
+    re.compile(p) for p in (
+        r"^/api/workspaces/list$",
+        rf"^{_W}/(peers|sessions|conclusions|dreams|scopes)/list(/all)?$",
+        rf"^{_W}/sessions/[^/]+/messages/list(/all)?$",
+        rf"^{_W}/scopes/[^/]+/sessions/list$",
+        rf"^{_W}/conclusions/query$",
+        rf"^{_W}/search$",
+        rf"^{_W}/(peers|sessions)/[^/]+/search$",
+        rf"^{_W}/peers/[^/]+/(representation|sessions)$",
+        # Chat queries memory; it does not change it.
+        rf"^{_W}/chat$",
+        rf"^{_W}/peers/[^/]+/chat$",
+        r"^/api/workspaces/merge/preview$",
+        r"^/api/soft-delete/check$",
+    )
+]
+_EXPORT_POST = re.compile(r"^/api/export/(workspace|peer|conclusions)/")
+_IMPORT_POST = re.compile(r"^/api/export/import/")
+
+
 def infer_permission(request: Request) -> str:
     """Infer the required RBAC permission for a request."""
     path = request.url.path
@@ -98,6 +122,14 @@ def infer_permission(request: Request) -> str:
 
     if path.startswith("/api/settings/") and method in _SETTINGS_METHODS:
         return "settings"
+
+    if method == "POST":
+        if _IMPORT_POST.match(path):
+            return "import"
+        if _EXPORT_POST.match(path):
+            return "export"
+        if any(p.match(path) for p in _READ_POST_PATTERNS):
+            return "read"
 
     if method == "DELETE":
         for pat in _DELETE_PATTERNS:
