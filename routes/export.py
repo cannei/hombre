@@ -9,22 +9,18 @@ import json
 import os
 import asyncio
 import logging
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
-from fastapi import APIRouter, Body, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from routes.honcho import (
     VALID_ID,
-    extract_items,
-    get_api_prefix,
     honcho_paginate_post,
     honcho_request as _honcho_request,
-    validate_proxy_path,
 )
+from routes.jsonstore import load_json, save_json
 
 log = logging.getLogger("hombre")
 
@@ -69,6 +65,8 @@ def validate_export_format(data: dict) -> tuple[bool, str]:
             return False, f"Missing '{key}' in data section"
         if not isinstance(data_section[key], list):
             return False, f"'data.{key}' must be an array"
+        if not all(isinstance(item, dict) for item in data_section[key]):
+            return False, f"'data.{key}' must contain objects"
 
     if "messages" in data_section and not isinstance(data_section["messages"], dict):
         return False, "'data.messages' must be an object (keyed by session_id)"
@@ -76,23 +74,26 @@ def validate_export_format(data: dict) -> tuple[bool, str]:
     return True, ""
 
 
-async def _export_messages(wid: str, sessions: list[dict]) -> dict[str, list[dict]]:
-    """Export all messages for all sessions in a workspace, keyed by session_id."""
-    messages: dict[str, list[dict]] = {}
-    for session in sessions:
-        sid = session.get("id", "")
-        if not sid:
-            continue
-        try:
-            messages[sid] = await honcho_paginate_post(
-                f"/workspaces/{wid}/sessions/{sid}/messages/list",
-                {"filters": {}},
-                fallback_keys=("messages",),
-            )
-        except HTTPException as e:
-            log.warning("Failed to export messages for session %s: %s", sid, e.detail)
-            messages[sid] = []
-    return messages
+async def _export_messages(wid: str, sessions: list[dict]) -> tuple[dict[str, list[dict]], list[str]]:
+    """All messages keyed by session ID, and a warning for each session that failed."""
+    warnings: list[str] = []
+    slots = asyncio.Semaphore(8)
+
+    async def fetch(sid: str) -> list[dict]:
+        async with slots:
+            try:
+                return await honcho_paginate_post(
+                    f"/workspaces/{wid}/sessions/{sid}/messages/list",
+                    {"filters": {}},
+                    fallback_keys=("messages",),
+                )
+            except HTTPException as e:
+                log.warning("Failed to export messages for session %s: %s", sid, e.detail)
+                warnings.append(f"messages of session '{sid}' are missing: {e.detail}")
+                return []
+
+    ids = [s["id"] for s in sessions if s.get("id")]
+    return dict(zip(ids, await asyncio.gather(*(fetch(sid) for sid in ids)), strict=True)), warnings
 
 
 def _strip_internal_fields(items: list[dict]) -> list[dict]:
@@ -108,28 +109,12 @@ def _strip_internal_fields(items: list[dict]) -> list[dict]:
 
 def _load_trash() -> dict:
     """Load trashed conclusions from disk."""
-    trash_file = TRASH_DIR / "conclusions.json"
-    if not trash_file.exists():
-        return {"conclusions": []}
-    try:
-        return json.loads(trash_file.read_text())
-    except (json.JSONDecodeError, OSError):
-        return {"conclusions": []}
+    return load_json(TRASH_DIR / "conclusions.json", ("conclusions",))
 
 
 def _save_trash(data: dict) -> None:
     """Persist trashed conclusions to disk atomically."""
-    TRASH_DIR.mkdir(parents=True, exist_ok=True)
-    trash_file = TRASH_DIR / "conclusions.json"
-    fd, tmp_path = tempfile.mkstemp(dir=TRASH_DIR, prefix=".conclusions-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(data, indent=2))
-        os.replace(tmp_path, trash_file)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+    save_json(TRASH_DIR / "conclusions.json", data)
 
 
 # ─── Export Endpoints ─────────────────────────────────────────────────────
@@ -154,9 +139,9 @@ async def export_workspace(wid: str):
     sessions = _strip_internal_fields(raw_sessions)
     conclusions = _strip_internal_fields(raw_conclusions)
 
-    messages = await _export_messages(wid, sessions)
+    messages, warnings = await _export_messages(wid, sessions)
 
-    export = {
+    export: dict = {
         "hombre_export": True,
         "version": EXPORT_VERSION,
         "export_date": datetime.now(timezone.utc).isoformat(),
@@ -167,6 +152,8 @@ async def export_workspace(wid: str):
             "conclusions": conclusions,
             "messages": messages,
         },
+        # Not empty: this file is not a complete backup.
+        "warnings": warnings,
     }
 
     log.info(
@@ -208,7 +195,7 @@ async def export_peer(wid: str, pid: str):
         fallback_keys=("conclusions",),
     )
 
-    export = {
+    export: dict = {
         "hombre_export": True,
         "version": EXPORT_VERSION,
         "export_date": datetime.now(timezone.utc).isoformat(),
@@ -240,7 +227,7 @@ async def export_conclusions(wid: str):
         fallback_keys=("conclusions",),
     )
 
-    export = {
+    export: dict = {
         "hombre_export": True,
         "version": EXPORT_VERSION,
         "export_date": datetime.now(timezone.utc).isoformat(),
@@ -273,32 +260,57 @@ class MergeRequest(BaseModel):
 # ─── Workspace Helpers ────────────────────────────────────────────────────
 
 
+# These raise when Honcho fails. Reading a failure as "nothing there" would make
+# every ID look free of conflicts.
+
+
 async def _workspace_exists(wid: str) -> bool:
     """Check if a workspace exists by listing all workspaces."""
-    try:
-        workspaces = await honcho_paginate_post("/workspaces/list", {"filters": {}}, fallback_keys=("workspaces",))
-        return any(w.get("id") == wid for w in workspaces)
-    except HTTPException as e:
-        log.warning("Failed to check workspace existence for %s: %s", wid, e.detail)
-        return False
+    workspaces = await honcho_paginate_post("/workspaces/list", {"filters": {}}, fallback_keys=("workspaces",))
+    return any(w.get("id") == wid for w in workspaces)
 
 
-async def _fetch_peers(wid: str) -> list[dict]:
-    """Fetch all peers from a workspace."""
-    try:
-        return await honcho_paginate_post(f"/workspaces/{wid}/peers/list", {"filters": {}}, fallback_keys=("peers",))
-    except HTTPException as e:
-        log.warning("Failed to fetch peers for workspace %s: %s", wid, e.detail)
-        return []
+async def _fetch_ids(wid: str, kind: str) -> set[str]:
+    """IDs of all peers or sessions of a workspace."""
+    return {item["id"] for item in await _fetch(wid, kind) if item.get("id")}
 
 
-async def _fetch_sessions(wid: str) -> list[dict]:
-    """Fetch all sessions from a workspace."""
-    try:
-        return await honcho_paginate_post(f"/workspaces/{wid}/sessions/list", {"filters": {}}, fallback_keys=("sessions",))
-    except HTTPException as e:
-        log.warning("Failed to fetch sessions for workspace %s: %s", wid, e.detail)
-        return []
+async def _fetch(wid: str, kind: str) -> list[dict]:
+    """All peers or sessions of a workspace."""
+    return await honcho_paginate_post(f"/workspaces/{wid}/{kind}/list", {"filters": {}}, fallback_keys=(kind,))
+
+
+async def _create_missing(
+    wid: str, kind: str, source_ids: list[str], strategy: str, suffix: str, id_mapping: dict[str, str] | None = None
+) -> dict[str, list]:
+    """Create peers or sessions in *wid*, resolving IDs that already exist there.
+
+    strategy: skip | rename | overwrite (create anyway; Honcho keeps the existing one)
+    """
+    existing = await _fetch_ids(wid, kind)
+    singular = kind.removesuffix("s")
+    done: dict[str, list] = {"created": [], "skipped": [], "renamed": [], "errors": []}
+    for old_id in source_ids:
+        new_id = (id_mapping or {}).get(old_id, old_id)
+        renamed = False
+        if new_id in existing:
+            if strategy == "skip":
+                done["skipped"].append(old_id)
+                continue
+            if strategy == "rename":
+                new_id = _resolve_conflict_id(new_id, existing, suffix=suffix)
+                renamed = True
+        try:
+            await _honcho_request("POST", f"/workspaces/{wid}/{kind}", {"id": new_id})
+        except HTTPException as e:
+            done["errors"].append(f"{singular} '{old_id}': {e.detail}")
+            log.warning("Failed to create %s %s: %s", singular, old_id, e.detail)
+            continue
+        existing.add(new_id)
+        done["created"].append({"old_id": old_id, "new_id": new_id})
+        if renamed:
+            done["renamed"].append(old_id)
+    return done
 
 
 def _resolve_conflict_id(base_id: str, existing_ids: set[str], suffix: str = "merged") -> str:
@@ -314,32 +326,31 @@ def _resolve_conflict_id(base_id: str, existing_ids: set[str], suffix: str = "me
 # ─── Merge Preview ────────────────────────────────────────────────────────
 
 
+async def _check_merge_request(req: MergeRequest) -> None:
+    """Shared validation of a merge and its preview."""
+    if req.conflict_strategy not in ("skip", "rename"):
+        raise HTTPException(status_code=400, detail="conflict_strategy_must_be_skip_or_rename")
+    if not VALID_ID.match(req.source_workspace_id) or not VALID_ID.match(req.target_workspace_id):
+        raise HTTPException(status_code=400, detail="invalid_workspace_id")
+    if req.source_workspace_id == req.target_workspace_id:
+        raise HTTPException(status_code=400, detail="source_and_target_must_differ")
+    if not await _workspace_exists(req.source_workspace_id):
+        raise HTTPException(status_code=404, detail=f"source_workspace_not_found: {req.source_workspace_id}")
+    if not await _workspace_exists(req.target_workspace_id):
+        raise HTTPException(status_code=404, detail=f"target_workspace_not_found: {req.target_workspace_id}")
+
+
 @workspace_router.post("/merge/preview")
 async def merge_preview(req: MergeRequest):
     """Preview what a merge would do without actually merging anything.
 
     Shows conflict count, non-conflicting peers, and detailed conflict info.
     """
-    if req.conflict_strategy not in ("skip", "rename"):
-        raise HTTPException(status_code=400, detail="conflict_strategy_must_be_skip_or_rename")
-
-    if not VALID_ID.match(req.source_workspace_id) or not VALID_ID.match(req.target_workspace_id):
-        raise HTTPException(status_code=400, detail="invalid_workspace_id")
-
-    if req.source_workspace_id == req.target_workspace_id:
-        raise HTTPException(status_code=400, detail="source_and_target_must_differ")
-
-    log.info("Merge preview: %s -> %s (strategy: %s)", req.source_workspace_id, req.target_workspace_id, req.conflict_strategy)
-
-    # Validate both workspaces exist
-    if not await _workspace_exists(req.source_workspace_id):
-        raise HTTPException(status_code=404, detail=f"source_workspace_not_found: {req.source_workspace_id}")
-    if not await _workspace_exists(req.target_workspace_id):
-        raise HTTPException(status_code=404, detail=f"target_workspace_not_found: {req.target_workspace_id}")
+    await _check_merge_request(req)
 
     # Fetch peers from both workspaces
-    source_peers = await _fetch_peers(req.source_workspace_id)
-    target_peers = await _fetch_peers(req.target_workspace_id)
+    source_peers = await _fetch(req.source_workspace_id, "peers")
+    target_peers = await _fetch(req.target_workspace_id, "peers")
 
     source_peer_ids = {p.get("id", "") for p in source_peers if p.get("id")}
     target_peer_ids = {p.get("id", "") for p in target_peers if p.get("id")}
@@ -362,11 +373,8 @@ async def merge_preview(req: MergeRequest):
         })
 
     # Preview sessions too
-    source_sessions = await _fetch_sessions(req.source_workspace_id)
-    target_sessions = await _fetch_sessions(req.target_workspace_id)
-
-    source_session_ids = {s.get("id", "") for s in source_sessions if s.get("id")}
-    target_session_ids = {s.get("id", "") for s in target_sessions if s.get("id")}
+    source_session_ids = await _fetch_ids(req.source_workspace_id, "sessions")
+    target_session_ids = await _fetch_ids(req.target_workspace_id, "sessions")
 
     session_conflicts = sorted(source_session_ids & target_session_ids)
 
@@ -403,126 +411,28 @@ async def merge_workspaces(req: MergeRequest):
     - skip:     don't copy conflicting items
     - rename:   add -merged suffix (-merged-1, -merged-2, etc.)
     """
-    if req.conflict_strategy not in ("skip", "rename"):
-        raise HTTPException(status_code=400, detail="conflict_strategy_must_be_skip_or_rename")
+    await _check_merge_request(req)
+    source_wid, target_wid = req.source_workspace_id, req.target_workspace_id
+    log.info("Merging workspace %s -> %s (strategy: %s)", source_wid, target_wid, req.conflict_strategy)
 
-    if not VALID_ID.match(req.source_workspace_id) or not VALID_ID.match(req.target_workspace_id):
-        raise HTTPException(status_code=400, detail="invalid_workspace_id")
-
-    if req.source_workspace_id == req.target_workspace_id:
-        raise HTTPException(status_code=400, detail="source_and_target_must_differ")
-
-    log.info("Merging workspace %s -> %s (strategy: %s)", req.source_workspace_id, req.target_workspace_id, req.conflict_strategy)
-
-    # Validate both workspaces exist
-    if not await _workspace_exists(req.source_workspace_id):
-        raise HTTPException(status_code=404, detail=f"source_workspace_not_found: {req.source_workspace_id}")
-    if not await _workspace_exists(req.target_workspace_id):
-        raise HTTPException(status_code=404, detail=f"target_workspace_not_found: {req.target_workspace_id}")
-
-    strategy = req.conflict_strategy
-    source_wid = req.source_workspace_id
-    target_wid = req.target_workspace_id
-
-    report = {
+    # Read the whole source before anything is written
+    source = {kind: sorted(await _fetch_ids(source_wid, kind)) for kind in ("peers", "sessions")}
+    conflicts = sorted(set(source["peers"]) & await _fetch_ids(target_wid, "peers"))
+    report: dict = {
         "status": "complete",
         "source": source_wid,
         "target": target_wid,
-        "peers_copied": 0,
-        "peers_skipped": 0,
-        "peers_renamed": 0,
-        "sessions_copied": 0,
-        "sessions_skipped": 0,
-        "sessions_renamed": 0,
-        "conflicts": [],
+        "conflicts": conflicts,
         "errors": [],
     }
+    for kind, ids in source.items():
+        done = await _create_missing(target_wid, kind, ids, req.conflict_strategy, "merged")
+        report[f"{kind}_copied"] = len(done["created"])
+        report[f"{kind}_skipped"] = len(done["skipped"])
+        report[f"{kind}_renamed"] = len(done["renamed"])
+        report["errors"] += done["errors"]
 
-    # ── Phase 1: Merge Peers ──────────────────────────────────────────────
-    source_peers = await _fetch_peers(source_wid)
-    target_peers = await _fetch_peers(target_wid)
-
-    source_peer_ids = {p.get("id", "") for p in source_peers if p.get("id")}
-    target_peer_ids = {p.get("id", "") for p in target_peers if p.get("id")}
-
-    peer_conflicts = sorted(source_peer_ids & target_peer_ids)
-    report["conflicts"] = peer_conflicts
-
-    # Build set of target IDs we'll be working with (may grow if renaming)
-    active_target_ids = set(target_peer_ids)
-
-    for peer in source_peers:
-        pid = peer.get("id", "")
-        if not pid:
-            continue
-
-        is_conflict = pid in target_peer_ids
-
-        if is_conflict:
-            if strategy == "skip":
-                report["peers_skipped"] += 1
-                log.info("Skipping conflicting peer: %s", pid)
-                continue
-            else:  # rename
-                new_id = _resolve_conflict_id(pid, active_target_ids, suffix="merged")
-                active_target_ids.add(new_id)
-                report["peers_renamed"] += 1
-        else:
-            new_id = pid
-
-        # Create the peer in target workspace
-        try:
-            await _honcho_request("POST", f"/workspaces/{target_wid}/peers", {"id": new_id})
-            report["peers_copied"] += 1
-            log.info("Merged peer: %s -> %s%s", pid, new_id, " (renamed)" if is_conflict and strategy == "rename" else "")
-        except HTTPException as e:
-            report["errors"].append(f"peer '{pid}': {e.detail}")
-            log.warning("Failed to merge peer %s: %s", pid, e.detail)
-
-    # ── Phase 2: Merge Sessions ───────────────────────────────────────────
-    source_sessions = await _fetch_sessions(source_wid)
-    target_sessions = await _fetch_sessions(target_wid)
-
-    source_session_ids = {s.get("id", "") for s in source_sessions if s.get("id")}
-    target_session_ids = {s.get("id", "") for s in target_sessions if s.get("id")}
-
-    session_conflicts = source_session_ids & target_session_ids
-    active_target_session_ids = set(target_session_ids)
-
-    for session in source_sessions:
-        sid = session.get("id", "")
-        if not sid:
-            continue
-
-        is_conflict = sid in target_session_ids
-
-        if is_conflict:
-            if strategy == "skip":
-                report["sessions_skipped"] += 1
-                log.info("Skipping conflicting session: %s", sid)
-                continue
-            else:  # rename
-                new_id = _resolve_conflict_id(sid, active_target_session_ids, suffix="merged")
-                active_target_session_ids.add(new_id)
-                report["sessions_renamed"] += 1
-        else:
-            new_id = sid
-
-        # Create the session in target workspace
-        try:
-            await _honcho_request("POST", f"/workspaces/{target_wid}/sessions", {"id": new_id})
-            report["sessions_copied"] += 1
-            log.info("Merged session: %s -> %s%s", sid, new_id, " (renamed)" if is_conflict and strategy == "rename" else "")
-        except HTTPException as e:
-            report["errors"].append(f"session '{sid}': {e.detail}")
-            log.warning("Failed to merge session %s: %s", sid, e.detail)
-
-    log.info(
-        "Merge complete: peers copied=%d skipped=%d renamed=%d | sessions copied=%d skipped=%d renamed=%d | errors=%d",
-        report["peers_copied"], report["peers_skipped"], report["peers_renamed"],
-        report["sessions_copied"], report["sessions_skipped"], report["sessions_renamed"],
-        len(report["errors"]),
-    )
+    log.info("Merge complete: %s", {k: v if isinstance(v, int) else len(v) for k, v in report.items() if k != "status"})
     return report
 
 
@@ -543,87 +453,31 @@ async def delete_conclusion(wid: str, cid: str):
 
     log.info("Moving conclusion %s to trash and deleting from workspace %s", cid, wid)
 
-    # Try to fetch the full conclusion data before deleting
-    conclusion_data = {"id": cid}
-    try:
-        result = await _honcho_request("GET", f"/workspaces/{wid}/conclusions/{cid}")
-        if isinstance(result, dict):
-            conclusion_data = result
-    except HTTPException:
-        # Fallback: try list endpoint to find the conclusion
-        try:
-            result = await _honcho_request("POST", f"/workspaces/{wid}/conclusions/list", {
-                "filters": {"observer_id": cid}
-            })
-            items = result.get("items", []) if isinstance(result, dict) else []
-            match = next((c for c in items if c.get("id") == cid), None)
-            if match:
-                conclusion_data = match
-        except HTTPException:
-            pass
+    # Without its content the trash entry could not be restored, so a failure here stops the delete.
+    conclusion = await _honcho_request("GET", f"/workspaces/{wid}/conclusions/{cid}")
+    entry = {
+        "workspace_id": wid,
+        "conclusion": conclusion,
+        "deleted_at": datetime.now(timezone.utc).isoformat(),
+    }
 
-    # Save to trash before deleting from Honcho
+    # Save to trash first, and take it back out only if Honcho clearly refused the
+    # delete. After a timeout or a 5xx it may be gone, and this is the last copy.
     async with _trash_lock:
         trash = await asyncio.to_thread(_load_trash)
-        trash["conclusions"].append({
-            "workspace_id": wid,
-            "conclusion": conclusion_data,
-            "deleted_at": datetime.now(timezone.utc).isoformat(),
-        })
+        trash["conclusions"] = [
+            t for t in trash["conclusions"]
+            if t.get("workspace_id") != wid or (t.get("conclusion") or {}).get("id") != cid
+        ] + [entry]
         await asyncio.to_thread(_save_trash, trash)
-
-    # Delete from Honcho
-    await _honcho_request("DELETE", f"/workspaces/{wid}/conclusions/{cid}")
+        try:
+            await _honcho_request("DELETE", f"/workspaces/{wid}/conclusions/{cid}")
+        except HTTPException as e:
+            if 400 <= e.status_code < 500 and e.status_code != 404:
+                trash["conclusions"].remove(entry)
+                await asyncio.to_thread(_save_trash, trash)
+            raise
     return {"status": "deleted", "workspace_id": wid, "conclusion_id": cid}
-
-
-@workspace_router.delete("/{wid}/sessions/{sid}/messages/{mid}")
-async def delete_message(wid: str, sid: str, mid: str):
-    """Delete a message from a Honcho session permanently.
-
-    Proxies DELETE /v3/workspaces/{wid}/sessions/{sid}/messages/{mid}.
-    This actually removes the message from Honcho — not a soft-delete.
-    """
-    if not VALID_ID.match(wid):
-        raise HTTPException(status_code=400, detail="invalid_workspace_id")
-    if not VALID_ID.match(sid):
-        raise HTTPException(status_code=400, detail="invalid_session_id")
-    if not VALID_ID.match(mid):
-        raise HTTPException(status_code=400, detail="invalid_message_id")
-
-    log.info("Deleting message %s from session %s in workspace %s", mid, sid, wid)
-    await _honcho_request("DELETE", f"/workspaces/{wid}/sessions/{sid}/messages/{mid}")
-    return {"status": "deleted", "workspace_id": wid, "session_id": sid, "message_id": mid}
-
-
-# ─── Catch-all proxy routes (must be LAST on this router) ──────────────────
-# These prevent workspace_router from intercepting requests meant for the
-# Honcho proxy (GET/POST on /api/workspaces itself).
-
-
-@workspace_router.get("/{path:path}")
-async def workspace_proxy_get(request: Request, path: str):
-    """Catch-all GET proxy so workspace_router doesn't block list/detail requests."""
-    decoded = validate_proxy_path(path)
-    if decoded is None:
-        raise HTTPException(status_code=400, detail="invalid_path")
-    full_path = f"/workspaces/{decoded}" if decoded else "/workspaces/list"
-    # Forward ?target= / ?page= / ?size= etc.; Honcho silently ignores what it never receives.
-    return await _honcho_request("GET", full_path, params=list(request.query_params.multi_items()))
-
-
-@workspace_router.post("/{path:path}")
-async def workspace_proxy_post(request: Request, path: str):
-    """Catch-all POST proxy so workspace_router doesn't block list/create requests."""
-    decoded = validate_proxy_path(path)
-    if decoded is None:
-        raise HTTPException(status_code=400, detail="invalid_path")
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    full_path = f"/workspaces/{decoded}" if decoded else "/workspaces/list"
-    return await _honcho_request("POST", full_path, body, params=list(request.query_params.multi_items()))
 
 
 # ─── Trash Endpoints ──────────────────────────────────────────────────────
@@ -724,16 +578,18 @@ async def import_preview(file: UploadFile = File(...)):
         content = await file.read()
         data = json.loads(content.decode("utf-8"))
     except json.JSONDecodeError as e:
-        raise HTTPException(status_code=400, detail=f"invalid_json: {e}")
+        raise HTTPException(status_code=400, detail=f"invalid_json: {e}") from e
     except UnicodeDecodeError:
-        raise HTTPException(status_code=400, detail="file_must_be_utf8")
+        raise HTTPException(status_code=400, detail="file_must_be_utf8") from None
 
     # Validate format
     is_valid, error = validate_export_format(data)
     if not is_valid:
         raise HTTPException(status_code=400, detail=f"invalid_export_format: {error}")
 
-    target_ws = data.get("workspace_id", "")
+    target_ws = data["workspace_id"]
+    if not isinstance(target_ws, str) or not VALID_ID.match(target_ws):
+        raise HTTPException(status_code=400, detail="invalid_export_format: invalid workspace_id")
     export_data = data.get("data", {})
 
     # Build conflict report
@@ -760,39 +616,19 @@ async def import_preview(file: UploadFile = File(...)):
 
 async def _check_conflicts(target_ws: str, export_data: dict) -> dict:
     """Check for existing resources that would conflict with the import."""
-    conflicts = {
+    conflicts: dict = {
         "peer_conflicts": [],
         "session_conflicts": [],
         "has_conflicts": False,
+        "workspace_exists": await _workspace_exists(target_ws),
     }
-
-    # Check if target workspace exists
-    workspace_exists = await _workspace_exists(target_ws)
-    conflicts["workspace_exists"] = workspace_exists
-
-    if not workspace_exists:
+    if not conflicts["workspace_exists"]:
         return conflicts
 
-    # Check peer conflicts
-    existing_peers = await _fetch_peers(target_ws)
-    existing_peer_ids = {p.get("id", "") for p in existing_peers}
-    for peer in export_data.get("peers", []):
-        pid = peer.get("id", "")
-        if pid in existing_peer_ids:
-            conflicts["peer_conflicts"].append(pid)
-
-    # Check session conflicts
-    existing_sessions = await _fetch_sessions(target_ws)
-    existing_session_ids = {s.get("id", "") for s in existing_sessions}
-    for session in export_data.get("sessions", []):
-        sid = session.get("id", "")
-        if sid in existing_session_ids:
-            conflicts["session_conflicts"].append(sid)
-
-    conflicts["has_conflicts"] = (
-        len(conflicts["peer_conflicts"]) > 0 or len(conflicts["session_conflicts"]) > 0
-    )
-
+    for kind, key in (("peers", "peer_conflicts"), ("sessions", "session_conflicts")):
+        existing = await _fetch_ids(target_ws, kind)
+        conflicts[key] = [item["id"] for item in export_data.get(kind, []) if item.get("id") in existing]
+    conflicts["has_conflicts"] = bool(conflicts["peer_conflicts"] or conflicts["session_conflicts"])
     return conflicts
 
 
@@ -810,73 +646,23 @@ async def import_confirm(req: ImportConfirmRequest):
         raise HTTPException(status_code=400, detail="conflict_strategy_must_be_skip_overwrite_or_rename")
 
     data = req.data
-    id_mapping = req.id_mapping or {}
-    strategy = req.conflict_strategy
+    source: dict[str, list[str]] = {}
+    for kind in ("peers", "sessions"):
+        items = data.get(kind, [])
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise HTTPException(status_code=400, detail=f"invalid_import_data: {kind}")
+        source[kind] = [item["id"] for item in items if item.get("id")]
 
-    log.info("Importing workspace %s with strategy '%s'", req.workspace_id, strategy)
+    log.info("Importing workspace %s with strategy '%s'", req.workspace_id, req.conflict_strategy)
 
-    imported = {
-        "peers_created": [],
-        "peers_skipped": [],
-        "sessions_created": [],
-        "sessions_skipped": [],
-        "errors": [],
-    }
-
-    # Fetch existing peers once before looping
-    existing_peer_ids = {p.get("id", "") for p in await _fetch_peers(req.workspace_id) if p.get("id")}
-
-    # Create peers
-    for peer in data.get("peers", []):
-        old_id = peer.get("id", "")
-        if not old_id:
-            continue
-
-        new_id = id_mapping.get(old_id, old_id)
-
-        if new_id in existing_peer_ids:
-            if strategy == "skip":
-                imported["peers_skipped"].append(old_id)
-                continue
-            elif strategy == "rename":
-                new_id = _resolve_conflict_id(new_id, existing_peer_ids, suffix="imported")
-            # overwrite: just create (will replace if API allows)
-
-        try:
-            await _honcho_request("POST", f"/workspaces/{req.workspace_id}/peers", {"id": new_id})
-            existing_peer_ids.add(new_id)
-            imported["peers_created"].append({"old_id": old_id, "new_id": new_id})
-            log.info("Created peer: %s -> %s", old_id, new_id)
-        except HTTPException as e:
-            imported["errors"].append(f"peer '{old_id}': {e.detail}")
-            log.warning("Failed to create peer %s: %s", old_id, e.detail)
-
-    # Fetch existing sessions once before looping
-    existing_session_ids = {s.get("id", "") for s in await _fetch_sessions(req.workspace_id) if s.get("id")}
-
-    # Create sessions
-    for session in data.get("sessions", []):
-        old_id = session.get("id", "")
-        if not old_id:
-            continue
-
-        new_id = id_mapping.get(old_id, old_id)
-
-        if new_id in existing_session_ids:
-            if strategy == "skip":
-                imported["sessions_skipped"].append(old_id)
-                continue
-            elif strategy == "rename":
-                new_id = _resolve_conflict_id(new_id, existing_session_ids, suffix="imported")
-
-        try:
-            await _honcho_request("POST", f"/workspaces/{req.workspace_id}/sessions", {"id": new_id})
-            existing_session_ids.add(new_id)
-            imported["sessions_created"].append({"old_id": old_id, "new_id": new_id})
-            log.info("Created session: %s -> %s", old_id, new_id)
-        except HTTPException as e:
-            imported["errors"].append(f"session '{old_id}': {e.detail}")
-            log.warning("Failed to create session %s: %s", old_id, e.detail)
+    imported: dict[str, list] = {"errors": []}
+    for kind, ids in source.items():
+        done = await _create_missing(
+            req.workspace_id, kind, ids, req.conflict_strategy, "imported", req.id_mapping
+        )
+        imported[f"{kind}_created"] = done["created"]
+        imported[f"{kind}_skipped"] = done["skipped"]
+        imported["errors"] += done["errors"]
 
     # Note about conclusions and messages
     conclusions_count = len(data.get("conclusions", []))
@@ -891,7 +677,7 @@ async def import_confirm(req: ImportConfirmRequest):
         len(imported["errors"]),
     )
 
-    result = {
+    result: dict = {
         "status": "complete",
         "workspace_id": req.workspace_id,
         "imported": imported,

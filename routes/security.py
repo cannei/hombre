@@ -32,7 +32,7 @@ from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
-from routes.supabase import get_admin_client, get_client, is_configured as supabase_configured
+from routes.supabase import get_admin_client, get_client, is_configured as supabase_configured, new_client
 
 log = logging.getLogger("hombre")
 
@@ -85,10 +85,9 @@ def _is_public_path(path: str) -> bool:
 
 
 _SETTINGS_METHODS = {"POST", "PUT", "DELETE"}
-_DELETE_PATTERNS = [
-    re.compile(r"^/api/workspaces/[^/]+$"),
-    re.compile(r"^/api/workspaces/[^/]+/sessions/[^/]+$"),
-]
+# Honcho's own administration: minting API keys and managing tenants. Hombre's
+# Honcho key may allow both, which would outrank any dashboard role.
+_HONCHO_ADMIN_PATH = re.compile(r"^/api/(keys|tenants)(/|$)")
 
 
 # Honcho v3 reads with POST (lists, search, chat, representation), so a POST is
@@ -96,7 +95,7 @@ _DELETE_PATTERNS = [
 _W = r"/api/workspaces/[^/]+"
 _READ_POST_PATTERNS = [
     re.compile(p) for p in (
-        r"^/api/workspaces/list$",
+        r"^/api/workspaces/list(/all)?$",
         rf"^{_W}/(peers|sessions|conclusions|dreams|scopes)/list(/all)?$",
         rf"^{_W}/sessions/[^/]+/messages/list(/all)?$",
         rf"^{_W}/scopes/[^/]+/sessions/list$",
@@ -123,6 +122,9 @@ def infer_permission(request: Request) -> str:
     if path.startswith("/api/settings/") and method in _SETTINGS_METHODS:
         return "settings"
 
+    if _HONCHO_ADMIN_PATH.match(path):
+        return "settings"
+
     if method == "POST":
         if _IMPORT_POST.match(path):
             return "import"
@@ -132,9 +134,6 @@ def infer_permission(request: Request) -> str:
             return "read"
 
     if method == "DELETE":
-        for pat in _DELETE_PATTERNS:
-            if pat.match(path):
-                return "delete"
         return "delete"
 
     if method in {"POST", "PUT"}:
@@ -236,7 +235,8 @@ class AccessLogger:
             method,
             str(status),
             f"{duration_ms:.1f}ms",
-            path,
+            # The path arrives URL-decoded: a %0A in it must not start a new log line.
+            re.sub(r"[\x00-\x1f\x7f]", "?", path),
         ]
         if client_ip:
             parts.append(f"ip={client_ip}")
@@ -274,25 +274,27 @@ def _parse_users() -> dict[str, dict[str, str]]:
 
     multi = os.environ.get("DASHBOARD_USERS", "")
     if multi:
-        for entry in multi.split(","):
-            entry = entry.strip()
-            if not entry:
+        for entry in filter(None, (e.strip() for e in multi.split(","))):
+            uname, _, rest = entry.partition(":")
+            pwd, sep, role = rest.rpartition(":")
+            if not sep:
+                pwd, role = rest, "admin"  # user:pass
+            if not uname or not pwd or role not in ROLE_PERMISSIONS:
+                # Never log the entry: it holds a password.
+                log.error("DASHBOARD_USERS: ignoring an invalid entry for user %r (expected user:password:role)", uname)
                 continue
-            parts = entry.split(":")
-            if len(parts) == 3:
-                uname, pwd, role = parts
-                if role in ROLE_PERMISSIONS:
-                    users[uname] = {"password": pwd, "role": role}
-            elif len(parts) == 2:
-                uname, pwd = parts
-                users[uname] = {"password": pwd, "role": "admin"}
+            users[uname] = {"password": pwd, "role": role}
+        if not users:
+            # Somebody asked for a login; starting without one would be open access.
+            raise RuntimeError("DASHBOARD_USERS is set but has no valid user:password:role entry")
     else:
         user = os.environ.get("DASHBOARD_USER", "")
         pwd = os.environ.get("DASHBOARD_PASSWORD", "")
         role = os.environ.get("DASHBOARD_ROLE", "admin")
         if user and pwd:
             if role not in ROLE_PERMISSIONS:
-                role = "admin"
+                log.error("DASHBOARD_ROLE %r is not a role; using 'viewer'", role)
+                role = "viewer"
             users[user] = {"password": pwd, "role": role}
 
     # Update the module-level cache in-place so that every holder of a
@@ -384,14 +386,6 @@ class RoleBasedAuthMiddleware(BaseHTTPMiddleware):
     Sets request.state.user, request.state.role, request.state.permissions.
     """
 
-    # Paths that require the 'settings' permission (POST/PUT/DELETE)
-    _SETTINGS_METHODS = {"POST", "PUT", "DELETE"}
-    # Patterns for destructive operations requiring 'delete' permission
-    _DELETE_PATTERNS = [
-        re.compile(r"^/api/workspaces/[^/]+$"),             # DELETE workspace
-        re.compile(r"^/api/workspaces/[^/]+/sessions/[^/]+$"),  # DELETE session
-    ]
-
     def __init__(self, app) -> None:
         super().__init__(app)
         self.users = _parse_users()
@@ -417,16 +411,12 @@ class RoleBasedAuthMiddleware(BaseHTTPMiddleware):
             return None
 
         for uname, info in self.users.items():
-            if hmac.compare_digest(user, uname) and hmac.compare_digest(password, info["password"]):
+            # Compare bytes: compare_digest raises on non-ASCII text.
+            if hmac.compare_digest(user.encode(), uname.encode()) and hmac.compare_digest(
+                password.encode(), info["password"].encode()
+            ):
                 return uname, info["role"]
         return None
-
-    def _infer_permission(self, request: Request) -> str:
-        """Infer the required permission for this request."""
-        return infer_permission(request)
-
-    def _has_permission(self, permissions: set[str], required: str) -> bool:
-        return required in permissions
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         # Skip health, static, auth routes, and index
@@ -460,8 +450,8 @@ class RoleBasedAuthMiddleware(BaseHTTPMiddleware):
         request.state.permissions = permissions
 
         # Check role-based permission
-        required = self._infer_permission(request)
-        if not self._has_permission(permissions, required):
+        required = infer_permission(request)
+        if required not in permissions:
             log.warning(
                 "Access denied: user=%s role=%s required=%s path=%s",
                 username, role, required, request.url.path,
@@ -490,6 +480,10 @@ class EnhancedSecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         response.headers["X-XSS-Protection"] = "1; mode=block"
 
+        # Revalidate (ETag) so an upgrade never runs a new page with an old script.
+        if request.url.path.startswith("/static"):
+            response.headers["Cache-Control"] = "no-cache"
+
         # HSTS (only on HTTPS or when behind proxy)
         proto = request.headers.get("x-forwarded-proto", request.url.scheme)
         if proto == "https":
@@ -513,6 +507,16 @@ class EnhancedSecurityHeadersMiddleware(BaseHTTPMiddleware):
 # Middleware: Supabase JWT Authentication
 # ---------------------------------------------------------------------------
 
+def supabase_role(user) -> str:
+    """Role of a Supabase user, from ``app_metadata`` (default: viewer).
+
+    Not ``user_metadata``: users can edit that themselves with the public anon
+    key, so a role stored there lets anybody make themselves an admin.
+    """
+    role = (getattr(user, "app_metadata", None) or {}).get("role", "viewer")
+    return role if role in ROLE_PERMISSIONS else "viewer"
+
+
 class SupabaseAuthMiddleware(BaseHTTPMiddleware):
     """
     Authenticate requests using Supabase JWT tokens.
@@ -523,13 +527,6 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
     Sets request.state.user, request.state.role, request.state.permissions
     on successful auth.
     """
-
-    # Map Supabase roles to Hombre permission sets
-    _ROLE_MAP = {
-        "admin":  ROLE_PERMISSIONS["admin"],
-        "editor": ROLE_PERMISSIONS["editor"],
-        "viewer": ROLE_PERMISSIONS["viewer"],
-    }
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         # Skip if Supabase not configured
@@ -543,59 +540,45 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
         # Get Authorization header
         auth = request.headers.get("authorization", "")
 
-        # Check for Bearer token (Supabase JWT)
-        if auth.startswith("Bearer "):
-            token = auth[7:]
-            try:
-                client = get_admin_client() or get_client()
-                if not client:
-                    log.warning("Supabase client not available for auth")
-                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+        # No Supabase JWT: fall through to Basic Auth.
+        if not auth.startswith("Bearer "):
+            return await call_next(request)
 
-                # CRITICAL FIX: supabase-py's auth.get_user() is a synchronous
-                # HTTP call that blocks the entire asyncio event loop. Wrap it
-                # in a thread so other requests (including health checks) can
-                # still be served.
-                user = await asyncio.to_thread(client.auth.get_user, token)
-                if user and user.user:
-                    role = self._get_role(user.user)
-                    permissions = self._ROLE_MAP.get(role, ROLE_PERMISSIONS["viewer"])
-                    request.state.user = user.user.email or user.user.id or "supabase_user"
-                    request.state.role = role
-                    request.state.permissions = permissions
-                    request.state.auth_method = "supabase"
+        unauthorized = JSONResponse({"error": "unauthorized"}, status_code=401)
+        client = get_admin_client() or get_client()
+        if not client:
+            log.warning("Supabase client not available for auth")
+            return unauthorized
+        # Only the token lookup is guarded: an error further down the stack is
+        # not a failed login. get_user() is a blocking HTTP call, hence the thread.
+        try:
+            result = await asyncio.to_thread(client.auth.get_user, auth[7:])
+        except Exception as e:
+            log.warning("Supabase auth failed: %s", e)
+            return unauthorized
+        user = result.user if result else None
+        if not user:
+            log.warning("Supabase auth: no user returned")
+            return unauthorized
 
-                    required = infer_permission(request)
-                    if required not in permissions:
-                        log.warning(
-                            "Access denied (Supabase): user=%s role=%s required=%s path=%s",
-                            request.state.user, role, required, request.url.path,
-                        )
-                        return JSONResponse(
-                            {"error": "forbidden", "required_permission": required},
-                            status_code=403,
-                        )
+        role = supabase_role(user)
+        permissions = ROLE_PERMISSIONS[role]
+        request.state.user = user.email or user.id or "supabase_user"
+        request.state.role = role
+        request.state.permissions = permissions
+        request.state.auth_method = "supabase"
 
-                    log.debug("Supabase auth: user=%s role=%s", request.state.user, role)
-                    return await call_next(request)
-                else:
-                    log.warning("Supabase auth: no user returned")
-                    return JSONResponse({"error": "unauthorized"}, status_code=401)
-            except Exception as e:
-                log.warning("Supabase auth failed: %s", e)
-                return JSONResponse({"error": "unauthorized"}, status_code=401)
-
-        # Fall through to other auth methods (Basic Auth, etc.)
+        required = infer_permission(request)
+        if required not in permissions:
+            log.warning(
+                "Access denied (Supabase): user=%s role=%s required=%s path=%s",
+                request.state.user, role, required, request.url.path,
+            )
+            return JSONResponse(
+                {"error": "forbidden", "required_permission": required},
+                status_code=403,
+            )
         return await call_next(request)
-
-    def _get_role(self, user) -> str:
-        """Determine user role from Supabase user metadata."""
-        # Check user metadata for role, default to 'viewer'
-        metadata = getattr(user, "user_metadata", {}) or {}
-        role = metadata.get("role", "viewer")
-        if role not in self._ROLE_MAP:
-            role = "viewer"
-        return role
 
 
 # ---------------------------------------------------------------------------
@@ -619,7 +602,7 @@ async def auth_login(req: LoginRequest):
     """Authenticate a user with Supabase email and password."""
     if not supabase_configured():
         raise HTTPException(status_code=503, detail="supabase_not_configured")
-    client = get_client()
+    client = new_client()  # own session, never shared between users
     if not client:
         raise HTTPException(status_code=503, detail="supabase_client_unavailable")
 
@@ -630,7 +613,7 @@ async def auth_login(req: LoginRequest):
         )
     except Exception as e:
         log.warning("Supabase login failed for %s: %s", req.email, e)
-        raise HTTPException(status_code=401, detail="invalid_credentials")
+        raise HTTPException(status_code=401, detail="invalid_credentials") from e
 
     session = getattr(resp, "session", None)
     user = getattr(resp, "user", None)
@@ -638,17 +621,12 @@ async def auth_login(req: LoginRequest):
     if not token or not user:
         raise HTTPException(status_code=401, detail="invalid_credentials")
 
-    metadata = getattr(user, "user_metadata", {}) or {}
-    role = metadata.get("role", "viewer")
-    if role not in ROLE_PERMISSIONS:
-        role = "viewer"
-
     return {
         "token": token,
         "user": {
             "id": getattr(user, "id", ""),
             "email": getattr(user, "email", req.email),
-            "role": role,
+            "role": supabase_role(user),
         },
     }
 
@@ -658,7 +636,7 @@ async def auth_magic_link(req: MagicLinkRequest):
     """Send a Supabase magic link / OTP email."""
     if not supabase_configured():
         raise HTTPException(status_code=503, detail="supabase_not_configured")
-    client = get_client()
+    client = new_client()  # own session, never shared between users
     if not client:
         raise HTTPException(status_code=503, detail="supabase_client_unavailable")
 
@@ -669,19 +647,19 @@ async def auth_magic_link(req: MagicLinkRequest):
         )
     except Exception as e:
         log.warning("Supabase magic-link failed for %s: %s", req.email, e)
-        raise HTTPException(status_code=400, detail="magic_link_failed")
+        raise HTTPException(status_code=400, detail="magic_link_failed") from e
 
     return {"status": "ok"}
 
 
 @auth_router.post("/logout")
-async def auth_logout():
-    """Sign out of the Supabase client session (stateless JWTs are cleared client-side)."""
-    if supabase_configured():
-        client = get_client()
-        if client:
-            try:
-                await asyncio.to_thread(client.auth.sign_out)
-            except Exception as e:
-                log.debug("Supabase sign_out ignored: %s", e)
+async def auth_logout(request: Request):
+    """Revoke the caller's own Supabase session. The browser drops its token."""
+    auth = request.headers.get("authorization", "")
+    client = get_admin_client()
+    if client and auth.startswith("Bearer "):
+        try:
+            await asyncio.to_thread(client.auth.admin.sign_out, auth[7:], "local")
+        except Exception as e:
+            log.debug("Supabase sign_out ignored: %s", e)
     return {"status": "ok"}

@@ -230,9 +230,9 @@ def parse_env_file(path: str) -> dict:
     try:
         content = Path(path).read_text()
     except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="env_file_not_found")
+        raise HTTPException(status_code=404, detail="env_file_not_found") from None
     except PermissionError:
-        raise HTTPException(status_code=403, detail="permission_denied")
+        raise HTTPException(status_code=403, detail="permission_denied") from None
 
     for line in content.splitlines():
         line = line.strip()
@@ -248,7 +248,7 @@ def sanitize_value(value: str) -> str:
     return value.replace("\n", "").replace("\r", "")
 
 
-def write_env_file(path: str, data: dict) -> None:
+def write_env_file(path: str, data: dict[str, object]) -> None:
     env_path = Path(path)
     if not env_path.exists():
         raise HTTPException(status_code=404, detail="env_file_not_found")
@@ -258,24 +258,36 @@ def write_env_file(path: str, data: dict) -> None:
         raise HTTPException(status_code=400, detail=f"invalid_keys: {', '.join(sorted(invalid_keys))}")
 
     # Validate every value before touching the file.
-    for key, value in data.items():
-        validate_setting(key, sanitize_value(str(value)))
+    values: dict[str, str | None] = {key: validate_setting(key, sanitize_value(str(value))) for key, value in data.items()}
+    update_env_file(env_path, values, env_path.name + ".bak")
 
-    # Backup to writable directory before modifying
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    backup_path = BACKUP_DIR / (env_path.name + ".bak")
-    shutil.copy2(env_path, backup_path)
 
-    content = env_path.read_text()
+# One writer at a time: each write reads the file, changes lines and saves it.
+_env_lock = asyncio.Lock()
+
+
+def update_env_file(path: Path, data: dict[str, str | None], backup_name: str) -> None:
+    """Set (or, for None, remove) keys in an env file, keeping every other line.
+
+    The file is backed up first. *backup_name* must be unique per file: Honcho's
+    and Hombre's env files are usually both called ``.env``.
+    """
+    content = ""
+    if path.exists():
+        content = path.read_text()
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, BACKUP_DIR / backup_name)
     for key, value in data.items():
-        sanitized = validate_setting(key, sanitize_value(str(value)))
-        pattern = rf"^{re.escape(key)}=.*$"
-        new_line = f"{key}={sanitized}"
-        if re.search(pattern, content, re.MULTILINE):
-            content = re.sub(pattern, lambda _: new_line, content, flags=re.MULTILINE)
-        else:
-            content = content.rstrip() + "\n" + new_line + "\n"
-    env_path.write_text(content)
+        pattern = re.compile(rf"^{re.escape(key)}=.*(?:\n|\Z)", re.MULTILINE)
+        new_line = "" if value is None else f"{key}={sanitize_value(value)}\n"
+        if pattern.search(content):
+            # Backslashes in a value must not be read as group references.
+            content = pattern.sub(new_line.replace("\\", r"\\"), content)
+        elif new_line:
+            content = (content.rstrip() + "\n" if content.strip() else "") + new_line
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # In place, not by rename: either file may be a single-file bind mount.
+    path.write_text(content)
 
 
 class SettingsWriteRequest(BaseModel):
@@ -379,23 +391,7 @@ def _read_hombre_env() -> dict:
         return {}
 
 
-def _write_hombre_env(data: dict) -> None:
-    """Write/replace keys in Hombre's .env file. Creates if missing."""
-    env = _read_hombre_env()
-    env.update(data)
-
-    lines = []
-    for key, value in env.items():
-        lines.append(f"{key}={sanitize_value(str(value))}")
-
-    # Backup before modifying (consistent with _write_dashboard_users_to_env)
-    if _HOMBRE_ENV_PATH.exists():
-        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        backup_path = BACKUP_DIR / (_HOMBRE_ENV_PATH.name + ".bak")
-        shutil.copy2(_HOMBRE_ENV_PATH, backup_path)
-
-    _HOMBRE_ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _HOMBRE_ENV_PATH.write_text("\n".join(lines) + "\n")
+_HOMBRE_BACKUP_NAME = "hombre-own.env.bak"
 
 
 @router.get("/supabase")
@@ -419,36 +415,37 @@ async def read_supabase_settings(request: Request):
 
 
 class SupabaseWriteRequest(BaseModel):
-    SUPABASE_URL: str = ""
-    SUPABASE_KEY: str = ""
-    SUPABASE_SERVICE_KEY: str = ""
+    """A key that is left out, or sent back masked, keeps its value. "" removes it."""
+
+    SUPABASE_URL: str | None = None
+    SUPABASE_KEY: str | None = None
+    SUPABASE_SERVICE_KEY: str | None = None
 
 
 @router.post("/supabase")
 async def write_supabase_settings(req: SupabaseWriteRequest, request: Request):
     """Write Supabase config to Hombre's .env and set in os.environ."""
     user = _get_user(request)
-
     data = {
-        "SUPABASE_URL": req.SUPABASE_URL.strip(),
-        "SUPABASE_KEY": req.SUPABASE_KEY.strip(),
-        "SUPABASE_SERVICE_KEY": req.SUPABASE_SERVICE_KEY.strip(),
+        key: value.strip()
+        for key, value in req.model_dump(exclude_none=True).items()
+        if "****" not in value
     }
 
-    # CRITICAL FIX: _write_hombre_env() calls shutil.copy2() and
-    # Path.write_text() — synchronous I/O that blocks the event loop.
-    await asyncio.to_thread(_write_hombre_env, data)
-
-    # Update os.environ so values take effect immediately
-    for key, value in data.items():
-        if value:
-            os.environ[key] = value
-        elif key in os.environ:
-            del os.environ[key]
-    reset_clients()
+    async with _env_lock:
+        await asyncio.to_thread(
+            update_env_file, _HOMBRE_ENV_PATH, {k: v or None for k, v in data.items()}, _HOMBRE_BACKUP_NAME
+        )
+        # Update os.environ so values take effect immediately
+        for key, value in data.items():
+            if value:
+                os.environ[key] = value
+            else:
+                os.environ.pop(key, None)
+        reset_clients()
 
     await _audit("settings.supabase.write", user=user, detail=f"keys={list(data.keys())}")
-    return {"status": "ok"}
+    return {"status": "ok", "configured": all(os.environ.get(k) for k in SUPABASE_ENV_KEYS)}
 
 
 @router.post("/write")
@@ -468,10 +465,8 @@ async def write_settings(req: SettingsWriteRequest, request: Request):
     data.update(dialectic_expansions)
 
     changed_keys = list(data.keys())
-    # CRITICAL FIX: write_env_file() calls shutil.copy2(), Path.read_text(),
-    # and Path.write_text() — all synchronous filesystem operations that block
-    # the event loop. Move to a thread pool.
-    await asyncio.to_thread(write_env_file, HONCHO_ENV_PATH, data)
+    async with _env_lock:
+        await asyncio.to_thread(write_env_file, HONCHO_ENV_PATH, data)
     await _audit("settings.write", user=user, detail=f"keys={changed_keys}")
     return {"status": "ok", "env_path": HONCHO_ENV_PATH}
 
@@ -493,7 +488,7 @@ async def create_backup(request: Request):
 
 @router.get("/backups")
 async def list_backups(request: Request):
-    """List all .bak files in the backup directory."""
+    """List the backups of Honcho's env file."""
     _require_env_path()
     user = _get_user(request)
 
@@ -510,7 +505,7 @@ def _list_backup_files() -> list[dict]:
 
     backups = []
     for f in sorted(BACKUP_DIR.iterdir()):
-        if f.suffix == ".bak" and f.is_file():
+        if f.suffix == ".bak" and f.is_file() and f.name != _HOMBRE_BACKUP_NAME:
             stat = f.stat()
             backups.append({
                 "filename": f.name,
@@ -524,6 +519,24 @@ class RestoreRequest(BaseModel):
     filename: str | None = None
 
 
+# Keys only Hombre's own env file has.
+_HOMBRE_KEY = re.compile(r"^(DASHBOARD_USERS|SUPABASE_(URL|KEY|SERVICE_KEY))=", re.MULTILINE)
+
+
+def _restore_env(backup_path: Path, env_path: Path) -> None:
+    """Copy a backup over Honcho's env file, keeping the replaced file as a backup."""
+    if not backup_path.is_file():
+        raise HTTPException(status_code=404, detail="backup_not_found")
+    current = env_path.read_text() if env_path.exists() else ""
+    # Versions before 2026.12.23 saved both env files under one backup name.
+    if _HOMBRE_KEY.search(backup_path.read_text()) and not _HOMBRE_KEY.search(current):
+        raise HTTPException(status_code=409, detail="backup_is_not_honcho_env")
+    replaced = backup_path.read_bytes()
+    if current:
+        shutil.copy2(env_path, BACKUP_DIR / (env_path.name + ".before-restore.bak"))
+    env_path.write_bytes(replaced)
+
+
 @router.post("/restore")
 async def restore_backup(request: Request, body: RestoreRequest | None = None):
     _require_env_path()
@@ -531,18 +544,15 @@ async def restore_backup(request: Request, body: RestoreRequest | None = None):
     env_path = Path(HONCHO_ENV_PATH)
 
     if body and body.filename:
-        # Validate filename to prevent path traversal
-        filename = Path(body.filename).name
-        if ".." in filename or "/" in filename or "\\" in filename:
+        # A bare name inside BACKUP_DIR only
+        if Path(body.filename).name != body.filename or not body.filename.endswith(".bak"):
             raise HTTPException(status_code=400, detail="invalid_filename")
-        backup_path = BACKUP_DIR / filename
+        backup_path = BACKUP_DIR / body.filename
     else:
         backup_path = BACKUP_DIR / (env_path.name + ".bak")
 
-    if not backup_path.exists():
-        raise HTTPException(status_code=404, detail="backup_not_found")
-    # CRITICAL FIX: shutil.copy2() is synchronous I/O that blocks the event loop.
-    await asyncio.to_thread(shutil.copy2, backup_path, env_path)
+    async with _env_lock:
+        await asyncio.to_thread(_restore_env, backup_path, env_path)
     await _audit("settings.restore", user=user, detail=f"file={backup_path.name}")
     return {"status": "restored", "file": backup_path.name}
 
@@ -566,9 +576,10 @@ async def restart_containers(request: Request):
             raise HTTPException(status_code=500, detail="compose_restart_failed")
         return {"status": "restarting", "compose_dir": HONCHO_COMPOSE_DIR}
     except asyncio.TimeoutError:
-        raise HTTPException(status_code=500, detail="compose_restart_timeout")
+        proc.kill()
+        raise HTTPException(status_code=500, detail="compose_restart_timeout") from None
     except FileNotFoundError:
-        raise HTTPException(status_code=500, detail="docker_not_found")
+        raise HTTPException(status_code=500, detail="docker_not_found") from None
 
 
 # ---------------------------------------------------------------------------
@@ -592,49 +603,11 @@ class DashboardUsersRequest(BaseModel):
     users: list[DashboardUser]
 
 
-def _write_dashboard_users_to_env(
-    users: list[DashboardUser],
-    fallback_passwords: dict[str, str] | None = None,
-) -> None:
-    """Write the DASHBOARD_USERS env var to Hombre's own .env file."""
-    env_path = _HOMBRE_ENV_PATH
-    content = env_path.read_text() if env_path.exists() else ""
-
-    # Read existing passwords from current env to preserve when None provided
-    existing_passwords: dict[str, str] = dict(fallback_passwords or {})
-    match = re.search(r"^DASHBOARD_USERS=(.*)$", content, re.MULTILINE)
-    if match:
-        for entry in match.group(1).split(","):
-            parts = entry.split(":", 2)
-            if len(parts) == 3 and parts[1]:
-                existing_passwords[parts[0]] = parts[1]
-
-    entries = ",".join([
-        f"{u.username}:{u.password if u.password is not None else existing_passwords.get(u.username, '')}:{u.role}"
-        for u in users
-    ])
-    new_line = f"DASHBOARD_USERS={entries}"
-
-    pattern = r"^DASHBOARD_USERS=.*$"
-    if re.search(pattern, content, re.MULTILINE):
-        content = re.sub(pattern, lambda _: new_line, content, flags=re.MULTILINE)
-    else:
-        content = (content.rstrip() + "\n" if content.strip() else "") + new_line + "\n"
-
-    if env_path.exists():
-        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        backup_path = BACKUP_DIR / (env_path.name + ".bak")
-        shutil.copy2(env_path, backup_path)
-
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    env_path.write_text(content)
-
-
 @router.get("/users")
 async def list_users(request: Request):
     """List current dashboard users (passwords masked)."""
     user = _get_user(request)
-    permissions = getattr(request.state, "permissions", set())
+    permissions: set[str] = getattr(request.state, "permissions", set())
     if "settings" not in permissions:
         raise HTTPException(status_code=403, detail="forbidden")
 
@@ -654,35 +627,44 @@ async def list_users(request: Request):
 async def update_users(req: DashboardUsersRequest, request: Request):
     """Update dashboard users — writes Hombre's .env file + updates in-memory cache."""
     user = _get_user(request)
-    permissions = getattr(request.state, "permissions", set())
+    permissions: set[str] = getattr(request.state, "permissions", set())
     if "settings" not in permissions:
         raise HTTPException(status_code=403, detail="forbidden")
 
-    # Validate usernames, passwords, and roles
+    # Validate everything before anything is written
+    users: dict[str, dict[str, str]] = {}
     for u in req.users:
         if not VALID_ID.match(u.username):
             raise HTTPException(status_code=400, detail=f"invalid_username: {u.username}")
-        if u.password is not None and any(ch in u.password for ch in (":", ",", "\r", "\n")):
-            raise HTTPException(status_code=400, detail="invalid_password_characters")
+        if u.username in users:
+            raise HTTPException(status_code=400, detail=f"duplicate_username: {u.username}")
         if u.role not in ROLE_PERMISSIONS:
             raise HTTPException(
                 status_code=400,
                 detail=f"invalid_role: {u.role} (valid: {', '.join(sorted(ROLE_PERMISSIONS))})",
             )
+        # No password sent means "keep the current one"
+        password = u.password or _users_cache.get(u.username, {}).get("password", "")
+        if not password:
+            raise HTTPException(status_code=400, detail=f"password_required: {u.username}")
+        # Kept passwords too: one from DASHBOARD_PASSWORD may hold a comma, which
+        # would split into other logins when DASHBOARD_USERS is read again.
+        bad = ",\r\n" if u.password is None else ":,\r\n"
+        if any(ch in password for ch in bad):
+            raise HTTPException(status_code=400, detail=f"invalid_password_characters: {u.username}")
+        users[u.username] = {"password": password, "role": u.role}
+    if not any(info["role"] == "admin" for info in users.values()):
+        # An empty list would also turn authentication off for everybody.
+        raise HTTPException(status_code=400, detail="at_least_one_admin_required")
 
-    # Snapshot existing passwords before mutating _users_cache
-    existing_passwords = {uname: info.get("password", "") for uname, info in _users_cache.items()}
-
-    # CRITICAL FIX: _write_dashboard_users_to_env() calls shutil.copy2(),
-    # Path.read_text(), and Path.write_text() — synchronous I/O.
-    await asyncio.to_thread(_write_dashboard_users_to_env, req.users, existing_passwords)
-
-    # Update the in-memory cache (same dict object the middleware references)
-    # Preserve existing passwords when not provided (None)
-    _users_cache.clear()
-    for u in req.users:
-        password = u.password if u.password is not None else existing_passwords.get(u.username, "")
-        _users_cache[u.username] = {"password": password, "role": u.role}
+    entries = ",".join(f"{name}:{info['password']}:{info['role']}" for name, info in users.items())
+    async with _env_lock:
+        await asyncio.to_thread(
+            update_env_file, _HOMBRE_ENV_PATH, {"DASHBOARD_USERS": entries}, _HOMBRE_BACKUP_NAME
+        )
+        # Same dict object the middleware references
+        _users_cache.clear()
+        _users_cache.update(users)
 
     await _audit("settings.users.write", user=user, detail=f"users={[u.username for u in req.users]}")
     return {"status": "ok", "count": len(req.users)}
@@ -726,14 +708,18 @@ async def trigger_sync(req: SyncTriggerRequest, request: Request):
     observer = req.observer
     if not observer:
         try:
-            peers_data = await _honcho_request(
-                "POST",
-                f"/workspaces/{req.workspace_id}/peers/list",
-                body={"filters": {}},
+            items = await honcho_paginate_post(
+                f"/workspaces/{req.workspace_id}/peers/list", {"filters": {}}, fallback_keys=("peers",)
             )
-            items = peers_data.get("items", []) if isinstance(peers_data, dict) else []
-            if items:
-                observer = items[0].get("id", "")
+            # Honcho never dreams about unobserved peers; a merged peer's memory moved away.
+            observer = next(
+                (
+                    p["id"] for p in items
+                    if p.get("id") and not p.get("merged_into")
+                    and (p.get("configuration") or {}).get("observe_me") is not False
+                ),
+                None,
+            )
         except HTTPException:
             pass  # will be caught below if still empty
 
@@ -756,26 +742,18 @@ async def trigger_sync(req: SyncTriggerRequest, request: Request):
         return {"status": "sync_triggered", "workspace_id": req.workspace_id, "result": result}
     except HTTPException as e:
         log.warning("Sync trigger failed for %s: %s", req.workspace_id, e.detail)
-        raise HTTPException(status_code=502, detail=f"sync_trigger_failed: {e.detail}")
+        raise HTTPException(status_code=502, detail=f"sync_trigger_failed: {e.detail}") from e
 
 
 @sync_router.get("/status/{wid}")
-async def sync_status(wid: str, request: Request):
+async def sync_status(wid: str):
     """Get queue status for a workspace (proxies to Honcho queue/status)."""
     if not VALID_ID.match(wid):
         raise HTTPException(status_code=400, detail="invalid_workspace_id")
 
-    user = _get_user(request)
-    # Fire-and-forget: the sidebar polls this endpoint every few seconds.
-    # A slow Supabase audit write must not block the response or the UI stalls.
-    _audit_fire_and_forget("sync.status", user=user, detail=f"workspace={wid}")
-
-    try:
-        result = await _honcho_request("GET", f"/workspaces/{wid}/queue/status")
-        return result
-    except HTTPException as e:
-        log.warning("Sync status failed for %s: %s", wid, e.detail)
-        raise HTTPException(status_code=502, detail=f"sync_status_failed: {e.detail}")
+    # Not audited: every open dashboard polls this twice a minute.
+    # Honcho's own status passes through, so the UI can tell what is wrong.
+    return await _honcho_request("GET", f"/workspaces/{wid}/queue/status")
 
 
 class SyncBatchRequest(BaseModel):
@@ -821,6 +799,11 @@ async def trigger_sync_batch(req: SyncBatchRequest, request: Request):
         for peer in peers:
             pid = peer.get("id", "")
             if not pid or not VALID_ID.match(pid):
+                continue
+
+            # Honcho v3.9.0+: a merged peer's memory lives on the peer it was linked into.
+            if peer.get("merged_into"):
+                skipped.append({"peer": f"{wid}/{pid}", "reason": "merged"})
                 continue
 
             if req.skip_unobserved and (peer.get("configuration") or {}).get("observe_me") is False:

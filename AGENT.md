@@ -38,6 +38,7 @@ python -m unittest discover -s tests -v
 - `routes/security.py` — Security middleware (rate limiting, RBAC auth, Supabase JWT auth, request logging, shared user cache)
 - `routes/settings.py` — Settings API (read/write `.env`, restart containers, audit logging, user management); also contains `sync_router` (`/api/sync/*`) for manual sync trigger and queue status
 - `routes/deletes.py` — Soft-delete registry (Supabase or JSON file storage)
+- `routes/jsonstore.py` — Load/save of the JSON data files; atomic, and a damaged file raises instead of reading as empty
 - `routes/export.py` — Export/Import API, workspace merge, trash endpoints (`trash_router`), hard-delete for conclusions/messages
 - `schema/supabase.sql` — SQL schema for Supabase tables (soft_deletes, notifications, audit_logs)
 - `data/deleted.json` — Soft-deleted resource IDs (auto-created, used when Supabase not configured)
@@ -49,6 +50,7 @@ python -m unittest discover -s tests -v
 - `static/index.html` — SPA shell with sidebar nav (Logs renamed to Honcho Logs), sync indicator pinned to bottom, and auth section
 - `Dockerfile` — multi-stage hardened Python 3.15 image, non-root runtime; local changes are not published upstream
 - `docker-compose.yml` — Port 5000:5000, healthcheck (also exists in `~/docker/hombre/` deployment folder)
+- `CHANGELOG.md` — Release notes; add new entries here, not in `README.md`
 - `docs/API.md` — Complete API reference (all endpoints, request/response formats)
 - `docs/FEATURES.md` — Feature documentation (workspace, peers, sessions, chat, conclusions, export/import)
 - `docs/DEPLOYMENT.md` — Deployment guide (Docker, local dev, env vars, troubleshooting)
@@ -56,6 +58,10 @@ python -m unittest discover -s tests -v
 ## Conventions
 
 - All API calls go through `/api/{path}` proxy to Honcho `/v3/{path}`
+- There is one proxy (`proxy` in `app.py`, registered last). Permissions are checked on the received path, so `validate_proxy_path` rejects anything that could decode to another path; do not normalize instead
+- Frontend: every request uses `App.request`/`App.api` (adds the sign-in token). Change workspace only with `App.selectWorkspace`. The URL hash (`#/<tab>/<args>`) decides what is shown: navigate with `App.go()` or an `App.href()` link, and use `App.noteRoute()` to record a choice without rendering. `ChatTab.mount` and `ConclusionsTab.mount` build both the full tab and the peer panel. Each `renderTab` gets a new element; after an `await`, check `el.isConnected` or compare the request/state object before writing
+- Env files: write only through `update_env_file` under `_env_lock`, with a backup name unique per file
+- Supabase roles come from `app_metadata`, never `user_metadata` (user-editable)
 - `App.api()` is the centralized fetch helper (bodies supported for DELETE; no body on GET/HEAD; handles 204 responses and uses `cache: 'no-store'`)
 - XSS prevention: always use `App.escapeHtml()` / `App.escapeAttr()` in templates
 - Event delegation pattern for click handlers (no inline onclick)
@@ -79,7 +85,8 @@ python -m unittest discover -s tests -v
 - Workspace delete: `DELETE /v3/workspaces/{wid}` (requires deleting all sessions first)
 - Session delete: `DELETE /v3/workspaces/{wid}/sessions/{sid}`
 - Conclusion delete: `DELETE /v3/workspaces/{wid}/conclusions/{cid}` (moves to trash locally first)
-- Message delete: `DELETE /v3/workspaces/{wid}/sessions/{sid}/messages/{mid}`
+- No message delete endpoint exists in Honcho API (checked through v3.10.0)
+- Queue status on v3.9.0+ adds `failed_work_units`; `completed_work_units` no longer includes failures
 - No peer delete endpoint exists in Honcho API
 
 ## Honcho API Limitations — DELETE Operations
@@ -89,7 +96,7 @@ python -m unittest discover -s tests -v
 | Workspace   | Yes               | Must delete sessions first |
 | Session     | Yes               | None needed             |
 | Peer        | No                | Soft-delete locally (`routes/deletes.py`) |
-| Message     | Yes               | Hard-delete via proxy; also soft-delete locally |
+| Message     | No                | Soft-delete locally (`routes/deletes.py`) |
 | Conclusion  | Yes               | Hard-delete via proxy; also trash locally (`routes/export.py`) |
 
 ## New API Endpoints (Hombre-specific, not proxied to Honcho)
@@ -106,6 +113,8 @@ python -m unittest discover -s tests -v
 - `POST /api/soft-delete/restore` — Restore a deleted resource
 
 ### Pagination Helpers (`app.py`)
+- `POST /api/workspaces/list/all`, `POST /api/workspaces/{wid}/peers/list/all` — Fetch ALL workspaces or peers
+- All list-all endpoints accept `{filters}`, fail when any page fails, and return `truncated`
 - `POST /api/workspaces/{wid}/sessions/list/all` — Fetch ALL sessions (paginated, up to 5000)
 - `POST /api/workspaces/{wid}/conclusions/list/all` — Fetch ALL conclusions (paginated, up to 5000)
 - `POST /api/workspaces/{wid}/sessions/{sid}/messages/list/all` — Fetch ALL messages (paginated, up to 5000)
@@ -129,7 +138,7 @@ python -m unittest discover -s tests -v
 
 ### Hard Delete (`routes/export.py` — workspace_router)
 - `DELETE /api/workspaces/{wid}/conclusions/{cid}` — Move conclusion to trash and delete from Honcho
-- `DELETE /api/workspaces/{wid}/sessions/{sid}/messages/{mid}` — Delete message from Honcho permanently
+- `DELETE /api/workspaces/{wid}/sessions/{sid}/messages/{mid}` — Proxied to Honcho, which has no such endpoint and answers `405`; the UI uses soft-delete
 
 ### Workspace Merge (`routes/export.py`)
 - `POST /api/workspaces/merge/preview` — Preview merge conflicts (body: `{source_workspace_id, target_workspace_id, conflict_strategy}`)
@@ -206,7 +215,7 @@ python -m unittest discover -s tests -v
 - Settings operations logged to `logs/audit.log`
 - Tracks: `settings.read`, `settings.write`, `settings.backup`, `settings.restore`, `settings.restart`, `settings.users.read`, `settings.users.write`, `settings.supabase.read`, `settings.supabase.write`, `sync.trigger`, `sync.status`
 - Includes username and changed keys
-- Supabase audit writes use fire-and-forget pattern (`_audit_fire_and_forget`) — non-blocking for frequently-polled endpoints like sync status
+- Supabase audit writes use fire-and-forget pattern (`_audit_fire_and_forget`) — non-blocking; `GET /api/sync/status` is polled and not audited
 
 ### Security Headers
 

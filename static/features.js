@@ -17,6 +17,12 @@ const DreamsTab = {
   filterObserver: '',
   _poll: null,
 
+  statusBadge(s) {
+    const cls = s === 'completed' ? 'badge-green' : 'badge-accent';
+    const color = (s === 'failed' || s === 'interrupted') ? 'style="background:var(--destructive-bg,rgba(220,60,60,.15));color:var(--destructive)"' : '';
+    return `<span class="badge ${cls}" ${color}>${esc(s)}</span>`;
+  },
+
   async render(el) {
     const ws = App.state.workspace;
     if (!ws) return NoWorkspace(el);
@@ -72,7 +78,7 @@ const DreamsTab = {
       Modal.confirm('Run dreams for all peers', `Schedule dreams for every observed peer in ${scope}?`, async () => {
         Modal.close();
         await this.runBatch(false);
-      });
+      }, 'Run');
     });
     await this.load();
   },
@@ -138,18 +144,21 @@ const DreamsTab = {
     const box = document.getElementById('dream-list');
     if (!box || !ws) return;
     clearTimeout(this._poll);
+    const request = this._request = {}; // a newer load makes this one's answer stale
     const body = {};
     if (this.filterObserver) body.observer_id = this.filterObserver;
     let data;
     try {
       data = await App.api(`workspaces/${ws.id}/dreams/list?page=${this.page}&size=${this.size}`, { body });
     } catch (e) {
+      if (this._request !== request) return;
       const msg = (e.status === 404 || e.status === 405 || e.status === 501)
         ? 'Dreams are not supported by the connected Honcho server version.'
         : `Failed to load dreams: ${esc(e.message)}`;
       box.innerHTML = `<div class="text-sm text-muted">${msg}</div>`;
       return;
     }
+    if (this._request !== request || !box.isConnected) return;
     const items = data.items || [];
     const totalEl = document.getElementById('dream-total');
     if (totalEl) totalEl.textContent = `${data.total ?? items.length} run${data.total === 1 ? '' : 's'}`;
@@ -157,11 +166,6 @@ const DreamsTab = {
       box.innerHTML = '<div class="empty-state"><h3>No dreams yet</h3><p>Dreams run automatically after enough new conclusions, or run one above.</p></div>';
       return;
     }
-    const statusBadge = (s) => {
-      const cls = s === 'completed' ? 'badge-green' : 'badge-accent';
-      const color = (s === 'failed' || s === 'interrupted') ? 'style="background:var(--destructive-bg,rgba(220,60,60,.15));color:var(--destructive)"' : '';
-      return `<span class="badge ${cls}" ${color}>${esc(s)}</span>`;
-    };
     const dur = (r) => {
       if (!r.finished_at) return r.status === 'running' ? 'running…' : '—';
       const sec = Math.max(0, Math.round((new Date(r.finished_at) - new Date(r.started_at)) / 1000));
@@ -177,7 +181,7 @@ const DreamsTab = {
               <td class="mono">${esc(App.formatDateTime(r.started_at))}</td>
               <td><code>${esc(r.observer_id)}</code> → <code>${esc(r.observed_id)}</code></td>
               <td>${esc(r.dream_type || '—')}<div class="text-xs text-muted">${esc(r.trigger_reason || '')}</div></td>
-              <td>${statusBadge(r.status)}</td>
+              <td>${this.statusBadge(r.status)}</td>
               <td class="mono">+${esc(r.created_count)}</td>
               <td class="mono">−${esc(r.removed_count)}</td>
               <td>${r.peer_card_updated ? '<span class="badge badge-green">updated</span>' : '<span class="text-muted">—</span>'}</td>
@@ -422,10 +426,15 @@ const ConfigTab = {
     const box = document.getElementById('cfg-form');
     if (!box) return;
     box.innerHTML = '<div class="loading-overlay"><div class="spinner"></div></div>';
+    // Another level or target may be picked while this loads. Showing its form with
+    // this configuration would save one peer's settings onto another.
+    const request = this._request = {};
     let cfg;
     try { cfg = await this.fetchCurrent(); } catch (e) {
+      if (this._request !== request) return;
       box.innerHTML = `<div class="text-sm text-muted">Failed to load: ${esc(e.message)}</div>`; return;
     }
+    if (this._request !== request || !box.isConnected) return;
     if (cfg === null) { box.innerHTML = '<div class="empty-state"><h3>Nothing to configure</h3></div>'; return; }
     this.current = JSON.parse(JSON.stringify(cfg));
 
@@ -473,7 +482,7 @@ const ConfigTab = {
         await this.put({});
         Modal.close();
         this.loadForm();
-      });
+      }, 'Reset');
     });
   },
 
@@ -607,7 +616,7 @@ const SessionPeers = {
           await App.api(`workspaces/${ws.id}/sessions/${encodeURIComponent(sessionId)}/peers`, { method: 'DELETE', body: [peer] });
           Modal.close(); this.load(sessionId);
         } catch (e) { Modal.close(); App.toast(`Remove failed: ${e.message}`, 'error'); }
-      });
+      }, 'Remove');
     }));
     document.getElementById(`sp-add-btn-${sessionId}`)?.addEventListener('click', async () => {
       const peer = document.getElementById(`sp-add-${sessionId}`).value;

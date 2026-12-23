@@ -37,7 +37,6 @@ HONCHO_CONTRACT: list[tuple[str, str, tuple[str, ...]]] = [
     ("GET", "/v3/workspaces/{workspace_id}/sessions/{session_id}/peers/{peer_id}/config", ()),
     ("PUT", "/v3/workspaces/{workspace_id}/sessions/{session_id}/peers/{peer_id}/config", ()),
     ("POST", "/v3/workspaces/{workspace_id}/sessions/{session_id}/messages/list", ("page", "size")),
-    ("DELETE", "/v3/workspaces/{workspace_id}/sessions/{session_id}/messages/{message_id}", ()),
     ("POST", "/v3/workspaces/{workspace_id}/sessions/{session_id}/search", ()),
     ("POST", "/v3/workspaces/{workspace_id}/conclusions/list", ("page", "size")),
     ("POST", "/v3/workspaces/{workspace_id}/conclusions", ()),

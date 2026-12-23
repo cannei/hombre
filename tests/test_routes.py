@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -225,6 +226,15 @@ class RoutesTestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.calls[-1], "/v4/workspaces/w1/peers/p1/card")
 
+    def test_capabilities_report_chat_as_of(self):
+        for props, expected in (({"query": {}, "as_of": {}}, True), ({"query": {}}, False)):
+            spec = {"info": {"version": "x"}, "paths": {}, "components": {"schemas": {"DialecticOptions": {"properties": props}}}}
+            self._set_mock(lambda req, spec=spec: httpx.Response(200, json=spec))
+            app_module._capabilities_cache = None
+            self.addCleanup(setattr, app_module, "_capabilities_cache", None)
+            r = self.client.get("/api/honcho/capabilities")
+            self.assertEqual(r.json()["features"], {"chat_as_of": expected})
+
     def test_sync_trigger_batch_filters_cards_and_unobserved(self):
         scheduled_calls = []
 
@@ -238,6 +248,7 @@ class RoutesTestCase(unittest.TestCase):
                         {"id": "has_card", "configuration": {"observe_me": True}},
                         {"id": "missing_card", "configuration": {}},
                         {"id": "assistant", "configuration": {"observe_me": False}},
+                        {"id": "old_alice", "configuration": {}, "merged_into": "has_card"},
                     ],
                     "pages": 1,
                 })
@@ -259,7 +270,8 @@ class RoutesTestCase(unittest.TestCase):
         self.assertEqual(r1.status_code, 200)
         d1 = r1.json()
         self.assertEqual(d1["scheduled"], ["w1/missing_card"])
-        self.assertEqual(d1["skipped_count"], 2)
+        self.assertEqual(d1["skipped_count"], 3)
+        self.assertIn({"peer": "w1/old_alice", "reason": "merged"}, d1["skipped"])
         self.assertEqual(len(scheduled_calls), 1)
         self.assertEqual(scheduled_calls[0][1], {"observer": "missing_card", "dream_type": "card_refresh", "rebuild": True})
 
@@ -272,6 +284,162 @@ class RoutesTestCase(unittest.TestCase):
         # Invalid workspace_id rejected
         bad = self.client.post("/api/sync/trigger-batch", json={"workspace_id": "../bad"})
         self.assertEqual(bad.status_code, 400)
+
+
+    # ── Env files ──
+
+    def _env_files(self):
+        """Point Honcho's and Hombre's env files at two files that are both called .env."""
+        honcho, own = self.tmp_dir / "honcho" / ".env", self.tmp_dir / "own" / ".env"
+        for f, text in ((honcho, "DREAM_ENABLED=true\n"), (own, "# mine\nOTHER=1\nSUPABASE_KEY=abcd1234efgh5678\n")):
+            f.parent.mkdir()
+            f.write_text(text)
+        for target, name, value in (
+            (settings_mod, "HONCHO_ENV_PATH", str(honcho)),
+            (settings_mod, "_HOMBRE_ENV_PATH", own),
+            (settings_mod, "BACKUP_DIR", self.tmp_dir / "bak"),
+        ):
+            p = patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.dict(os.environ, {k: "" for k in settings_mod.SUPABASE_ENV_KEYS})
+        p.start()
+        self.addCleanup(p.stop)
+        return honcho, own
+
+    def test_hombre_env_never_restored_over_honcho_env(self):
+        honcho, _ = self._env_files()
+        self.assertEqual(self.client.post("/api/settings/write", json={"settings": {"DREAM_ENABLED": "false"}}).status_code, 200)
+        self.assertEqual(self.client.post("/api/settings/supabase", json={"SUPABASE_URL": "http://s"}).status_code, 200)
+        listed = self.client.get("/api/settings/backups").json()["backups"]
+        self.assertEqual([b["filename"] for b in listed], [".env.bak"])
+        self.assertEqual(self.client.post("/api/settings/restore", json={}).status_code, 200)
+        self.assertEqual(honcho.read_text(), "DREAM_ENABLED=true\n")
+        # A backup written by an older version may hold Hombre's file under Honcho's name.
+        (self.tmp_dir / "bak" / ".env.bak").write_text("DASHBOARD_USERS=a:b:admin\n")
+        self.assertEqual(self.client.post("/api/settings/restore", json={}).status_code, 409)
+        self.assertEqual(honcho.read_text(), "DREAM_ENABLED=true\n")
+
+    def test_supabase_settings_keep_masked_keys_and_comments(self):
+        _, own = self._env_files()
+        self.client.post("/api/settings/supabase", json={"SUPABASE_URL": "http://s", "SUPABASE_KEY": "abcd****5678"})
+        self.assertEqual(own.read_text(), "# mine\nOTHER=1\nSUPABASE_KEY=abcd1234efgh5678\nSUPABASE_URL=http://s\n")
+        self.client.post("/api/settings/supabase", json={"SUPABASE_URL": "", "SUPABASE_KEY": ""})
+        self.assertEqual(own.read_text(), "# mine\nOTHER=1\n")
+
+    def test_env_value_with_backslashes(self):
+        f = self.tmp_dir / "x.env"
+        f.write_text("A=1\nB=2")
+        settings_mod.update_env_file(f, {"A": r"\1\g<0>\n", "B": "3"}, "x.bak")
+        self.assertEqual(f.read_text(), "A=\\1\\g<0>\\n\nB=3\n")
+
+    def test_update_users_rejects_lockout_and_open_access(self):
+        self._env_files()
+        before = {"boss": {"password": "keep-this-password", "role": "admin"}}
+        sec_mod._users_cache.update(before)
+        for users, error in (
+            ([], "at_least_one_admin_required"),
+            ([{"username": "v", "role": "viewer", "password": "longenough"}], "at_least_one_admin_required"),
+            ([{"username": "new", "role": "admin"}], "password_required"),
+            ([{"username": "a", "role": "admin", "password": "longenough"}] * 2, "duplicate_username"),
+        ):
+            r = self.client.post("/api/settings/users", json={"users": users}, auth=("boss", "keep-this-password"))
+            self.assertEqual(r.status_code, 400, users)
+            self.assertIn(error, r.json()["detail"])
+        self.assertEqual(sec_mod._users_cache, before)
+
+    def test_kept_password_with_comma_is_not_saved(self):
+        _, own = self._env_files()
+        sec_mod._users_cache["boss"] = {"password": "pa,ss", "role": "admin"}
+        r = self.client.post("/api/settings/users", json={"users": [{"username": "boss", "role": "admin"}]}, auth=("boss", "pa,ss"))
+        self.assertEqual(r.status_code, 400)
+        self.assertNotIn("DASHBOARD_USERS", own.read_text())
+
+    def test_sync_finds_an_observer_past_the_first_page(self):
+        def handler(req: httpx.Request) -> httpx.Response:
+            self.calls.append((req.url.path, json.loads(req.content)))
+            if not req.url.path.endswith("/list"):
+                return httpx.Response(204)
+            items = [{"id": f"m{i}", "merged_into": "x"} for i in range(100)] if req.url.params["page"] == "1" else [{"id": "ok"}]
+            return httpx.Response(200, json={"items": items, "pages": 2})
+
+        self._set_mock(handler)
+        self.assertEqual(self.client.post("/api/sync/trigger", json={"workspace_id": "w"}).status_code, 200)
+        self.assertEqual(self.calls[-1][1]["observer"], "ok")
+
+    # ── Lists, trash and merge ──
+
+    def test_list_all_forwards_filters_and_fails_on_a_failed_page(self):
+        bodies = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            bodies.append(json.loads(req.content))
+            page = int(req.url.params["page"])
+            if page == 2 and "peers" in req.url.path:
+                return httpx.Response(500, json={"detail": "boom"})
+            return httpx.Response(200, json={"items": [{"id": f"{page}-{i}"} for i in range(100)], "pages": 2})
+
+        self._set_mock(handler)
+        r = self.client.post("/api/workspaces/w/conclusions/list/all", json={"filters": {"observer_id": "a"}})
+        self.assertEqual(r.json()["count"], 200)
+        self.assertEqual(bodies, [{"filters": {"observer_id": "a"}}] * 2)
+        self.assertGreaterEqual(self.client.post("/api/workspaces/w/peers/list/all", json={}).status_code, 500)
+
+    def test_conclusion_stays_when_it_cannot_be_trashed(self):
+        # Honcho may have deleted it before a 5xx or a timeout: then the trash keeps the only copy.
+        for failing, status, kept in (("GET", 500, 0), ("DELETE", 403, 0), ("DELETE", 504, 1), ("DELETE", 500, 1)):
+            methods = []
+
+            def handler(req: httpx.Request, failing=failing, status=status, methods=methods) -> httpx.Response:
+                methods.append(req.method)
+                return httpx.Response(status if req.method == failing else 200, json=self._HONCHO_CONCLUSION)
+
+            self._set_mock(handler)
+            self.assertEqual(self.client.delete("/api/workspaces/w1/conclusions/c1").status_code, status)
+            self.assertEqual("DELETE" in methods, failing == "DELETE")
+            self.assertEqual(len(self.client.get("/api/trash/conclusions").json()["conclusions"]), kept)
+
+    def test_damaged_registry_is_not_overwritten(self):
+        deletes_mod.DELETED_FILE.parent.mkdir(parents=True)
+        deletes_mod.DELETED_FILE.write_text('{"peers": [')
+        r = self.client.post("/api/soft-delete", json={"type": "peer", "id": "p", "workspace_id": "w"})
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(deletes_mod.DELETED_FILE.read_text(), '{"peers": [')
+
+    def _merge_mock(self, created, fail_target=False):
+        data = {"src": ["a", "b"], "dst": ["b"]}
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            path = req.url.path
+            if path.endswith("/workspaces/list"):
+                return httpx.Response(200, json={"items": [{"id": "src"}, {"id": "dst"}]})
+            if path.endswith("/list"):
+                wid = path.split("/")[-3]
+                if fail_target and wid == "dst":
+                    return httpx.Response(500, json={"detail": "boom"})
+                return httpx.Response(200, json={"items": [{"id": i} for i in data[wid]] if "/peers/" in path else []})
+            created.append((path, json.loads(req.content)["id"]))
+            return httpx.Response(201, json={})
+
+        self._set_mock(handler)
+
+    def test_merge_strategies(self):
+        for strategy, want in (("skip", ["a"]), ("rename", ["a", "b-merged"])):
+            created: list = []
+            self._merge_mock(created)
+            body = {"source_workspace_id": "src", "target_workspace_id": "dst", "conflict_strategy": strategy}
+            self.assertEqual(self.client.post("/api/workspaces/merge/preview", json=body).status_code, 200)
+            self.assertEqual(created, [])
+            r = self.client.post("/api/workspaces/merge", json=body).json()
+            self.assertEqual([c[1] for c in created], want)
+            self.assertEqual((r["conflicts"], r["peers_copied"], r["errors"]), (["b"], len(want), []))
+
+    def test_merge_stops_when_conflicts_cannot_be_read(self):
+        created: list = []
+        self._merge_mock(created, fail_target=True)
+        r = self.client.post("/api/workspaces/merge", json={"source_workspace_id": "src", "target_workspace_id": "dst", "conflict_strategy": "skip"})
+        self.assertGreaterEqual(r.status_code, 500)
+        self.assertEqual(created, [])
 
 
 if __name__ == "__main__":

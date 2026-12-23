@@ -43,7 +43,7 @@ class _FakeAuth:
         if creds.get("email") == "alice@example.com" and creds.get("password") == "secret123":
             return SimpleNamespace(
                 session=SimpleNamespace(access_token="jwt-alice"),
-                user=SimpleNamespace(id="u1", email="alice@example.com", user_metadata={"role": "editor"}),
+                user=SimpleNamespace(id="u1", email="alice@example.com", app_metadata={"role": "editor"}),
             )
         raise ValueError("Invalid login")
 
@@ -208,8 +208,8 @@ class SecurityTestCase(unittest.TestCase):
         sec_mod._users_cache["adm"] = {"password": "pw", "role": "admin"}
 
         fake_client = _FakeSupaClient({
-            "tok-viewer": SimpleNamespace(id="u1", email="v@example.com", user_metadata={"role": "viewer"}),
-            "tok-admin": SimpleNamespace(id="u2", email="a@example.com", user_metadata={"role": "admin"}),
+            "tok-viewer": SimpleNamespace(id="u1", email="v@example.com", app_metadata={"role": "viewer"}),
+            "tok-admin": SimpleNamespace(id="u2", email="a@example.com", app_metadata={"role": "admin"}),
         })
 
         with patch("routes.security.get_admin_client", return_value=fake_client):
@@ -242,7 +242,7 @@ class SecurityTestCase(unittest.TestCase):
         os.environ["SUPABASE_KEY"] = "anon-key"
         fake_client = _FakeSupaClient()
 
-        with patch("routes.security.get_client", return_value=fake_client):
+        with patch("routes.security.new_client", return_value=fake_client):
             ok = self.client.post("/api/auth/login", json={"email": "alice@example.com", "password": "secret123"})
             self.assertEqual(ok.status_code, 200)
             self.assertEqual(ok.json()["token"], "jwt-alice")
@@ -304,7 +304,7 @@ class SecurityTestCase(unittest.TestCase):
         os.environ["SUPABASE_URL"] = "http://supa.test"
         os.environ["SUPABASE_KEY"] = "anon-key"
         fake_client = _FakeSupaClient({
-            "tok-admin": SimpleNamespace(id="u2", email="a@example.com", user_metadata={"role": "admin"}),
+            "tok-admin": SimpleNamespace(id="u2", email="a@example.com", app_metadata={"role": "admin"}),
         })
 
         with patch("routes.supabase.get_admin_client", return_value=fake_client):
@@ -315,6 +315,62 @@ class SecurityTestCase(unittest.TestCase):
             r_auth = self.client.get("/api/auth/status", headers={"Authorization": "Bearer tok-admin"})
             self.assertEqual(r_auth.status_code, 200)
             self.assertEqual(r_auth.json()["user"], {"id": "u2", "email": "a@example.com", "role": "admin"})
+
+
+    def test_supabase_role_ignores_user_editable_metadata(self):
+        user = SimpleNamespace(user_metadata={"role": "admin"}, app_metadata={})
+        self.assertEqual(sec_mod.supabase_role(user), "viewer")
+        user.app_metadata = {"role": "editor"}
+        self.assertEqual(sec_mod.supabase_role(user), "editor")
+
+    def test_encoded_paths_cannot_bypass_permissions(self):
+        sec_mod._users_cache["vwr"] = {"password": "pw", "role": "viewer"}
+        sent = []
+        app_module._client = httpx.AsyncClient(
+            base_url="http://honcho.test",
+            transport=httpx.MockTransport(lambda req: sent.append(req) or httpx.Response(200, json={})),
+        )
+        for path in ("w%252Fpeers%253Fx/search", "w%2Fpeers%3Fx/search", "w%2F..%2Fw/search", "w%5Cpeers/search", "w//search"):
+            r = self.client.post(f"/api/workspaces/{path}", json={"id": "p"}, headers=_basic_header("vwr", "pw"))
+            self.assertIn(r.status_code, (400, 403), path)
+        self.assertEqual(sent, [])
+
+    def test_honcho_admin_endpoints_need_admin(self):
+        for role, allowed in (("viewer", False), ("editor", False), ("admin", True)):
+            sec_mod._users_cache["u"] = {"password": "pw", "role": role}
+            for path in ("/api/keys", "/api/tenants"):
+                for method in ("GET", "POST"):
+                    r = self.client.request(method, path, headers=_basic_header("u", "pw"))
+                    self.assertEqual(r.status_code != 403, allowed, (role, method, path))
+
+    def test_viewer_can_list_everything(self):
+        sec_mod._users_cache["vwr"] = {"password": "pw", "role": "viewer"}
+        for path in ("workspaces/list/all", "workspaces/w/peers/list/all", "workspaces/w/conclusions/list/all"):
+            r = self.client.post(f"/api/{path}", json={}, headers=_basic_header("vwr", "pw"))
+            self.assertEqual(r.status_code, 200, path)
+
+    def test_non_ascii_credentials(self):
+        sec_mod._users_cache["zoé"] = {"password": "pässwörd", "role": "admin"}
+        self.assertEqual(self.client.get("/api/settings/users", headers=_basic_header("zoé", "pässwörd")).status_code, 200)
+        self.assertEqual(self.client.get("/api/settings/users", headers=_basic_header("é", "x")).status_code, 401)
+
+    def test_parse_users(self):
+        def parse(**env):
+            with patch.dict(os.environ, env):
+                return sec_mod._parse_users()
+
+        self.assertEqual(
+            parse(DASHBOARD_USERS="a:pa:ss:admin, b:pw:viewer"),
+            {"a": {"password": "pa:ss", "role": "admin"}, "b": {"password": "pw", "role": "viewer"}},
+        )
+        self.assertEqual(list(parse(DASHBOARD_USERS="a:pw:admin,broken")), ["a"])
+        with self.assertRaises(RuntimeError):  # never fall back to open access
+            parse(DASHBOARD_USERS="a:pw:amdin")
+        self.assertEqual(parse(DASHBOARD_USER="a", DASHBOARD_PASSWORD="p", DASHBOARD_ROLE="amdin")["a"]["role"], "viewer")
+        self.assertEqual(parse(), {})
+
+    def test_static_files_are_revalidated(self):
+        self.assertEqual(self.client.get("/static/app.js").headers["cache-control"], "no-cache")
 
 
 if __name__ == "__main__":

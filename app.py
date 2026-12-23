@@ -5,11 +5,13 @@ import logging
 from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
+from typing import Literal
 
 import httpx
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from routes.honcho import (
@@ -19,11 +21,11 @@ from routes.honcho import (
     validate_proxy_path,
 )
 from routes.settings import router as settings_router
-from routes.settings import sync_router as sync_router
+from routes.settings import sync_router
 from routes.deletes import router as deletes_router
 from routes.export import router as export_router
-from routes.export import workspace_router as workspace_router
-from routes.export import trash_router as trash_router
+from routes.export import workspace_router
+from routes.export import trash_router
 from routes.security import (
     RateLimitMiddleware,
     RequestLoggingMiddleware,
@@ -40,7 +42,7 @@ log = logging.getLogger("hombre")
 HONCHO_URL = os.environ.get("HONCHO_URL", "http://localhost:8000")
 HONCHO_API_KEY = os.environ.get("HONCHO_API_KEY", "")
 ALLOWED_REQUEST_HEADERS = {"content-type", "accept", "accept-encoding", "user-agent"}
-ALLOWED_RESPONSE_HEADERS = {"content-type", "content-length", "location"}
+ALLOWED_RESPONSE_HEADERS = {"content-type", "location"}
 
 static_dir = Path(__file__).parent / "static"
 _client: httpx.AsyncClient | None = None
@@ -137,7 +139,7 @@ async def auth_status(request: Request):
     Must be accessible without authentication so the frontend can
     determine auth configuration during initialization.
     """
-    from routes.security import ROLE_PERMISSIONS, _users_cache
+    from routes.security import _users_cache, supabase_role
     from routes.supabase import get_admin_client, get_client
 
     supa = supabase_configured()
@@ -153,14 +155,10 @@ async def auth_status(request: Request):
                 try:
                     res = await asyncio.to_thread(client.auth.get_user, token)
                     if res and getattr(res, "user", None):
-                        metadata = getattr(res.user, "user_metadata", {}) or {}
-                        role = metadata.get("role", "viewer")
-                        if role not in ROLE_PERMISSIONS:
-                            role = "viewer"
                         user = {
                             "id": getattr(res.user, "id", ""),
                             "email": getattr(res.user, "email", ""),
-                            "role": role,
+                            "role": supabase_role(res.user),
                         }
                 except Exception as e:
                     log.debug("Auth status Bearer lookup ignored: %s", e)
@@ -177,7 +175,7 @@ async def honcho_capabilities():
         return _capabilities_cache[1]
 
     api_prefix = get_api_prefix()
-    result: dict = {"available": False, "api_prefix": api_prefix, "version": None, "paths": []}
+    result: dict = {"available": False, "api_prefix": api_prefix, "version": None, "paths": [], "features": {}}
     if _client is not None:
         try:
             resp = await _client.get("/openapi.json", timeout=5.0)
@@ -185,16 +183,22 @@ async def honcho_capabilities():
                 spec = resp.json()
                 info = spec.get("info", {}) if isinstance(spec, dict) else {}
                 paths = sorted((spec.get("paths") or {}).keys()) if isinstance(spec, dict) else []
+                schemas = (spec.get("components") or {}).get("schemas") or {} if isinstance(spec, dict) else {}
+                chat_props = (schemas.get("DialecticOptions") or {}).get("properties") or {}
                 result = {
                     "available": True,
                     "api_prefix": api_prefix,
                     "version": info.get("version"),
                     "paths": paths,
+                    # Request fields older Honcho versions silently ignore.
+                    "features": {"chat_as_of": "as_of" in chat_props},
                 }
         except Exception as e:
             log.debug("Honcho capabilities check failed: %s", e)
 
-    _capabilities_cache = (now, result)
+    # Remember only an answer: after a Honcho restart the next page load asks again.
+    if result["available"]:
+        _capabilities_cache = (now, result)
     return result
 
 
@@ -258,43 +262,39 @@ async def chat_stream(wid: str, pid: str, request: Request):
     )
 
 
-@app.post("/api/workspaces/{wid}/conclusions/list/all")
-async def list_all_conclusions(wid: str):
-    """Fetch ALL conclusions for a workspace by paginating through them."""
+class ListAllRequest(BaseModel):
+    filters: dict | None = None
+
+
+_LIST_ALL_MAX_PAGES = 50  # of 100 items
+
+
+async def _list_all(kind: str, path: str, req: ListAllRequest | None) -> dict:
+    """Every item of a Honcho list (up to 5000), with the caller's filters."""
+    filters = (req.filters if req else None) or {}
+    items = await honcho_paginate_post(
+        path, {"filters": filters}, max_pages=_LIST_ALL_MAX_PAGES, fallback_keys=(kind,)
+    )
+    return {kind: items, "count": len(items), "truncated": len(items) >= _LIST_ALL_MAX_PAGES * 100}
+
+
+@app.post("/api/workspaces/list/all")
+async def list_all_workspaces(req: ListAllRequest | None = None):
+    return await _list_all("workspaces", "/workspaces/list", req)
+
+
+@app.post("/api/workspaces/{wid}/{kind}/list/all")
+async def list_all_in_workspace(wid: str, kind: Literal["peers", "sessions", "conclusions"], req: ListAllRequest | None = None):
     if not VALID_ID.match(wid):
         return JSONResponse({"error": "invalid_id"}, status_code=400)
-
-    all_conclusions = await honcho_paginate_post(
-        f"/workspaces/{wid}/conclusions/list",
-        fallback_keys=("conclusions",),
-    )
-    return {"conclusions": all_conclusions, "count": len(all_conclusions)}
+    return await _list_all(kind, f"/workspaces/{wid}/{kind}/list", req)
 
 
 @app.post("/api/workspaces/{wid}/sessions/{sid}/messages/list/all")
-async def list_all_messages(wid: str, sid: str):
-    """Fetch ALL messages for a session by paginating through them."""
+async def list_all_messages(wid: str, sid: str, req: ListAllRequest | None = None):
     if not VALID_ID.match(wid) or not VALID_ID.match(sid):
         return JSONResponse({"error": "invalid_id"}, status_code=400)
-
-    all_messages = await honcho_paginate_post(
-        f"/workspaces/{wid}/sessions/{sid}/messages/list",
-        fallback_keys=("messages",),
-    )
-    return {"messages": all_messages, "count": len(all_messages)}
-
-
-@app.post("/api/workspaces/{wid}/sessions/list/all")
-async def list_all_sessions(wid: str):
-    """Fetch ALL sessions for a workspace by paginating through them."""
-    if not VALID_ID.match(wid):
-        return JSONResponse({"error": "invalid_id"}, status_code=400)
-
-    all_sessions = await honcho_paginate_post(
-        f"/workspaces/{wid}/sessions/list",
-        fallback_keys=("sessions",),
-    )
-    return {"sessions": all_sessions, "count": len(all_sessions)}
+    return await _list_all("messages", f"/workspaces/{wid}/sessions/{sid}/messages/list", req)
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +349,8 @@ async def honcho_logs(container: str, tail: int = Query(default=200, ge=1, le=50
                 "--timestamps", full_name,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                # A line longer than the limit (64 KiB by default) ends the stream.
+                limit=4 * 1024 * 1024,
             )
 
             while True:
@@ -363,7 +365,7 @@ async def honcho_logs(container: str, tail: int = Query(default=200, ge=1, le=50
                     # Process exited or stream ended
                     break
 
-                text = line.decode(errors="replace")
+                text = line.decode(errors="replace").rstrip("\r\n")
                 yield f"data: {text}\n\n"
 
         except asyncio.CancelledError:
@@ -386,11 +388,10 @@ async def honcho_logs(container: str, tail: int = Query(default=200, ge=1, le=50
     )
 
 
-# Keep this generic router after the dedicated workspace endpoints above.
-# Its catch-all POST route would otherwise intercept the chat SSE endpoint.
 app.include_router(workspace_router)
 
 
+# The one proxy to Honcho. Keep it last: it matches every /api path.
 @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy(path: str, request: Request):
     decoded_path = validate_proxy_path(path)
@@ -421,17 +422,12 @@ async def proxy(path: str, request: Request):
 
         if status >= 500:
             log.warning("Upstream error %d on %s %s", status, request.method, decoded_path)
-            await resp.aclose()
             return JSONResponse({"error": "upstream_error"}, status_code=status)
 
-        async def stream_gen():
-            try:
-                async for chunk in resp.aiter_bytes():
-                    yield chunk
-            finally:
-                await resp.aclose()
-
-        return StreamingResponse(stream_gen(), status_code=status, headers=resp_headers)
+        # The body is already read and decompressed, so its length is recomputed.
+        return Response(content=resp.content, status_code=status, headers=resp_headers)
+    except httpx.TimeoutException:
+        return JSONResponse({"error": "upstream_timeout"}, status_code=504)
     except httpx.ConnectError:
         return JSONResponse({"error": "upstream_unreachable"}, status_code=502)
     except Exception as e:
