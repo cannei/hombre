@@ -39,6 +39,21 @@ def get_client():
     return _client
 
 
+def new_client():
+    """A separate anon client for one sign-in.
+
+    Signing in stores the user's session on the client, so the shared client
+    must not be used for it.
+    """
+    if not is_configured():
+        return None
+    from supabase import ClientOptions, create_client
+
+    # No background refresh: its timer would outlive the request.
+    options = ClientOptions(auto_refresh_token=False, persist_session=False)
+    return create_client(_get_url(), _get_key(), options)
+
+
 def get_admin_client():
     """Get the Supabase admin client (service key)."""
     global _admin_client

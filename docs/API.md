@@ -441,6 +441,7 @@ Query a peer's representation using natural language. Supports SSE streaming.
 - `query` — Natural language question about the peer
 - `reasoning_level` — One of: `minimal`, `low`, `medium`, `high`, `max`
 - `session_id` — (Optional) Scope the query to a specific session
+- `as_of` — (Optional, Honcho v3.9.0+) Time the question is asked from; Honcho treats its UTC date as today. It does not limit which memories are read. Older versions ignore it
 - `stream` — Enable SSE streaming (recommended)
 
 **Streaming Response:**
@@ -487,7 +488,12 @@ data: [DONE]
 | `proxy_error` | Error during proxy request |
 | `settings_not_configured` | `HONCHO_ENV_PATH` or `HONCHO_COMPOSE_DIR` not set |
 | `env_file_not_found` | `.env` file does not exist |
-| `backup_not_found` | `.env.bak` file does not exist |
+| `backup_not_found` | The backup file does not exist |
+| `backup_is_not_honcho_env` | The backup holds Hombre's own settings, so it is not restored over Honcho's |
+| `at_least_one_admin_required` | The user list has no admin |
+| `password_required` | A new user has no password |
+| `unreadable_data_file` | A trash or soft-delete file is damaged; repair or move it |
+| `upstream_timeout` | Honcho did not answer in time (504) |
 | `compose_restart_failed` | `docker compose` command failed |
 | `compose_restart_timeout` | Docker compose restart timed out |
 | `docker_not_found` | Docker command not available |
@@ -521,11 +527,51 @@ data: [DONE]
 
 ## Additional Hombre Endpoints
 
-- **Auth (`/api/auth/*`)**: `GET /api/auth/status`, `POST /api/auth/login`, `POST /api/auth/magic-link`, `POST /api/auth/logout`
-- **Sync (`/api/sync/*`)**: `POST /api/sync/trigger`, `POST /api/sync/trigger-batch`, `GET /api/sync/status/{wid}`
-- **Settings (`/api/settings/*`)**: `GET /api/settings/users`, `POST /api/settings/users`, `GET /api/settings/supabase`, `POST /api/settings/supabase`
-- **Soft Delete (`/api/soft-delete/*`)**: `POST /api/soft-delete`, `POST /api/soft-delete/check`, `GET /api/soft-delete/list`, `POST /api/soft-delete/restore`
-- **Trash (`/api/trash/*`)**: `GET /api/trash/conclusions`, `POST /api/trash/conclusions/{cid}/restore`, `DELETE /api/trash/conclusions/{cid}`
-- **Workspace Merge**: `POST /api/workspaces/merge/preview`, `POST /api/workspaces/merge`
-- **Pagination Helpers**: `POST /api/workspaces/{wid}/sessions/list/all`, `POST /api/workspaces/{wid}/conclusions/list/all`, `POST /api/workspaces/{wid}/sessions/{sid}/messages/list/all`
-- **Honcho Introspection & Logs**: `GET /api/honcho/capabilities`, `GET /api/honcho/containers`, `GET /api/honcho/logs/{container}`
+Every endpoint Hombre answers itself. Anything else under `/api/` goes to Honcho.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/health` | Health check (no Honcho dependency) |
+| `GET` | `/api/auth/status` | Check auth configuration and current user |
+| `POST` | `/api/auth/login` | Login with Supabase email/password |
+| `POST` | `/api/auth/magic-link` | Send Supabase magic link |
+| `POST` | `/api/auth/logout` | Logout current user |
+| `POST` | `/api/sync/trigger` | Manual sync — triggers Honcho's `schedule_dream` |
+| `POST` | `/api/sync/trigger-batch` | Batch-schedule dreams for all or missing-card peers |
+| `GET` | `/api/sync/status/{wid}` | Queue status for a workspace |
+| `GET` | `/api/settings/read` | Read Honcho `.env` settings |
+| `POST` | `/api/settings/write` | Write settings to Honcho `.env` |
+| `GET` | `/api/settings/supabase` | Read Supabase config |
+| `POST` | `/api/settings/supabase` | Write Supabase config |
+| `GET` | `/api/settings/users` | List dashboard users |
+| `POST` | `/api/settings/users` | Update dashboard users |
+| `POST` | `/api/settings/backup` | Create `.env` backup |
+| `GET` | `/api/settings/backups` | List backups |
+| `POST` | `/api/settings/restore` | Restore from backup |
+| `POST` | `/api/settings/restart` | Restart Honcho containers |
+| `POST` | `/api/soft-delete` | Soft-delete a resource |
+| `POST` | `/api/soft-delete/check` | Check if resources are soft-deleted |
+| `GET` | `/api/soft-delete/list` | List soft-deleted resources |
+| `POST` | `/api/soft-delete/restore` | Restore a soft-deleted resource |
+| `POST` | `/api/export/workspace/{wid}` | Export entire workspace (paginated) |
+| `POST` | `/api/export/peer/{wid}/{pid}` | Export single peer |
+| `POST` | `/api/export/conclusions/{wid}` | Export all conclusions |
+| `POST` | `/api/export/import/workspace` | Upload JSON for import preview |
+| `POST` | `/api/export/import/confirm` | Confirm import with conflict resolution |
+| `POST` | `/api/workspaces/merge/preview` | Preview merge conflicts |
+| `POST` | `/api/workspaces/merge` | Execute workspace merge |
+| `DELETE` | `/api/workspaces/{wid}/conclusions/{cid}` | Move conclusion to trash and delete from Honcho |
+| `DELETE` | `/api/workspaces/{wid}/sessions/{sid}/messages/{mid}` | Passed to Honcho, which has no such endpoint and answers `405`; the UI hides messages locally |
+| `GET` | `/api/trash/conclusions` | List trashed conclusions |
+| `POST` | `/api/trash/conclusions/{cid}/restore` | Restore trashed conclusion |
+| `DELETE` | `/api/trash/conclusions/{cid}` | Permanently delete from trash |
+| `GET` | `/api/honcho/capabilities` | Introspect Honcho `/openapi.json` capabilities |
+| `GET` | `/api/honcho/containers` | List Honcho Docker containers and status |
+| `GET` | `/api/honcho/logs/{container}` | Stream live Honcho container logs via SSE |
+| `POST` | `/api/workspaces/list/all` | Fetch ALL workspaces (paginated) |
+| `POST` | `/api/workspaces/{wid}/peers/list/all` | Fetch ALL peers (paginated) |
+| `POST` | `/api/workspaces/{wid}/sessions/list/all` | Fetch ALL sessions (paginated) |
+| `POST` | `/api/workspaces/{wid}/conclusions/list/all` | Fetch ALL conclusions (paginated) |
+| `POST` | `/api/workspaces/{wid}/sessions/{sid}/messages/list/all` | Fetch ALL messages (paginated) |
+
+The `list/all` endpoints take `{filters}` as the body and return `count` and `truncated`.
