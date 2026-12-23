@@ -1,10 +1,12 @@
 const App = {
   state: {
     activeTab: 'overview',
+    routeArgs: [], // what follows the tab in the URL: #/peers/alice/chat -> ['alice', 'chat']
     workspace: null,
     workspaces: [],
     peers: [],
     sessions: [],
+    hidden: { peers: [], messages: [] }, // soft-deleted IDs of this workspace
     sessionPage: 1,
     sessionPageSize: 50,
     conclusionPage: 1,
@@ -14,29 +16,63 @@ const App = {
   },
 
   async init() {
-    this.bindNav();
+    window.addEventListener('hashchange', () => this.route());
     this.bindEventDelegation();
     this.bindWorkspaceSelect();
     await this.checkSupabaseAuth();
     await this.loadWorkspaces();
     this.initSyncIndicator();
     await this.loadPeersAndSessions();
-    this.renderTab('overview');
+    this.route();
   },
 
-  bindNav() {
-    document.querySelectorAll('.nav-item[data-tab]').forEach(el => {
-      const activate = () => {
-        document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-        el.classList.add('active');
-        this.state.activeTab = el.dataset.tab;
-        this.renderTab(el.dataset.tab);
-      };
-      el.addEventListener('click', activate);
-      el.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); }
-      });
+  /* The URL decides what is shown: #/<tab>/<args>. Reload, Back and links all go
+     through route(); to show something, change the URL with go(). */
+  href(...parts) {
+    return `#/${parts.map(encodeURIComponent).join('/')}`;
+  },
+
+  go(...parts) {
+    const hash = this.href(...parts);
+    if (location.hash === hash) this.route();
+    else location.hash = hash; // fires hashchange
+  },
+
+  /* Notes a choice made inside the shown tab, without rendering it again. */
+  noteRoute(...parts) {
+    history.replaceState(null, '', this.href(...parts));
+    this.state.routeArgs = parts.slice(1);
+  },
+
+  route() {
+    let parts = [];
+    try { parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent); } catch {}
+    const known = parts[0] && document.querySelector(`.nav-item[data-tab="${CSS.escape(parts[0])}"]`);
+    const tab = known ? parts[0] : 'overview';
+    const sameTab = this.state.activeTab === tab;
+    this.state.activeTab = tab;
+    this.state.routeArgs = known ? parts.slice(1) : [];
+    document.querySelectorAll('.nav-item').forEach(n => {
+      const active = n.dataset.tab === tab;
+      n.classList.toggle('active', active);
+      if (active) n.setAttribute('aria-current', 'page');
+      else n.removeAttribute('aria-current');
     });
+    Modal.close();
+    // Opening another peer keeps the list, its search and its scroll position.
+    if (sameTab && tab === 'peers' && document.getElementById('peer-panel')) PeersTab.showPanel();
+    else this.renderTab(tab);
+  },
+
+  /* The peer to start with: the one in the URL, else the last one used here, else the first. */
+  startPeer() {
+    const has = (id) => this.state.peers.some(p => p.id === id);
+    const last = localStorage.getItem(`hombre_peer:${this.state.workspace?.id}`);
+    return [this.state.routeArgs[0], last].find(has) || this.state.peers[0]?.id || '';
+  },
+
+  rememberPeer(id) {
+    if (id) localStorage.setItem(`hombre_peer:${this.state.workspace.id}`, id);
   },
 
   bindEventDelegation() {
@@ -45,16 +81,15 @@ const App = {
       if (!btn) return;
       const action = btn.dataset.action;
       const id = btn.dataset.id;
-      if (action === 'toggle-card') PeersTab.toggleCard(id);
-      else if (action === 'toggle-messages') SessionsTab.toggleMessages(id);
+      if (action === 'toggle-messages') SessionsTab.toggleMessages(id);
       else if (action === 'toggle-summary') SessionsTab.toggleSummary(id);
       else if (action === 'search-conclusions') ConclusionsTab.search();
-      else if (action === 'load-messages') MessagesTab.load();
       else if (action === 'send-chat') ChatTab.send();
       else if (action === 'load-more-messages') MessagesTab.loadMore();
-      else if (action === 'delete-conclusion') ConclusionsTab.deleteItem(id, btn);
-      else if (action === 'delete-message') MessagesTab.deleteItem(id, btn);
-      else if (action === 'delete-peer') PeersTab.deletePeer(id, btn);
+      else if (action === 'delete-conclusion') ConclusionsTab.deleteItem(id);
+      else if (action === 'delete-message') MessagesTab.deleteItem(id);
+      else if (action === 'delete-peer') PeersTab.deletePeer(id);
+      else if (action === 'restore-hidden') App.restoreHidden(id, id === 'peer' ? App.state.hidden.peers : MessagesTab.hiddenHere());
       else if (action === 'compare-peers') PeersTab.openCompare();
       else if (action === 'sessions-page-goto') { const p = parseInt(btn.dataset.page, 10); if (!isNaN(p)) SessionsTab.goToPage(p); }
       else if (action === 'conclusions-page-goto') { const p = parseInt(btn.dataset.page, 10); if (!isNaN(p)) ConclusionsTab.goToPage(p); }
@@ -66,6 +101,14 @@ const App = {
       else if (action === 'log-start') HonchoLogs.start();
       else if (action === 'log-stop') HonchoLogs.stop();
       else if (action === 'log-clear') HonchoLogs.clear();
+      else if (action === 'log-download') HonchoLogs.download();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (document.querySelector('.modal-overlay')) Modal.close();
+      // Not while typing: Escape must not throw away a half-written card or question.
+      else if (this.state.activeTab === 'peers' && this.state.routeArgs.length && !e.target.closest?.('input, textarea, select')) this.go('peers');
     });
 
     document.getElementById('modal-root').addEventListener('click', (e) => {
@@ -90,18 +133,8 @@ const App = {
 
   bindWorkspaceSelect() {
     const select = document.getElementById('workspace-select');
-    select.addEventListener('change', async () => {
-      const wsId = select.value;
-      this.state.workspace = this.state.workspaces.find(w => w.id === wsId) || null;
-      if (this.state.workspace) {
-        localStorage.setItem('hombre_workspace', wsId);
-        this.state.sessionPage = 1;
-        this.state.conclusionPage = 1;
-        await this.loadPeersAndSessions();
-        this.renderTab(this.state.activeTab);
-        this.refreshSyncIndicator();
-      }
-    });
+    select.addEventListener('change', () =>
+      this.selectWorkspace(this.state.workspaces.find(w => w.id === select.value) || null));
 
     document.querySelector('[data-action="create-workspace"]').addEventListener('click', () => {
       const label = document.createElement('label');
@@ -117,14 +150,27 @@ const App = {
         await App.api('workspaces', { body: { id } });
         Modal.close();
         await App.loadWorkspaces();
-        App.renderWorkspaceSelect();
-        App.renderTab(App.state.activeTab);
+        await App.selectWorkspace(App.state.workspaces.find(w => w.id === id) || App.state.workspace);
       });
     });
   },
 
-  async checkHealth() {
-    // Health status is now displayed by the sidebar sync indicator
+  /* The only way to change workspace: everything that belongs to the old one goes with it. */
+  async selectWorkspace(ws) {
+    // A peer or session in the URL belongs to the old workspace.
+    if (ws?.id !== this.state.workspace?.id) this.noteRoute(this.state.activeTab);
+    this.state.workspace = ws;
+    this.state.peers = [];
+    this.state.sessions = [];
+    this.state.hidden = { peers: [], messages: [] };
+    this.state.sessionPage = 1;
+    this.state.conclusionPage = 1;
+    if (ws) localStorage.setItem('hombre_workspace', ws.id);
+    else localStorage.removeItem('hombre_workspace');
+    this.renderWorkspaceSelect();
+    this.refreshSyncIndicator();
+    await this.loadPeersAndSessions();
+    if (this.state.workspace === ws) this.renderTab(this.state.activeTab);
   },
 
   async checkSupabaseAuth() {
@@ -149,20 +195,13 @@ const App = {
 
   async loadWorkspaces() {
     try {
-      const d = await this.api('workspaces/list', { body: {} });
-      this.state.workspaces = d.items || [];
-      const savedWs = localStorage.getItem('hombre_workspace');
-      if (savedWs && this.state.workspaces.find(w => w.id === savedWs)) {
-        this.state.workspace = this.state.workspaces.find(w => w.id === savedWs);
-      } else if (this.state.workspaces.length > 0) {
-        this.state.workspace = this.state.workspaces[0];
-      }
+      const d = await this.api('workspaces/list/all', { body: {} });
+      this.state.workspaces = d.workspaces || [];
+      const wanted = this.state.workspace?.id || localStorage.getItem('hombre_workspace');
+      this.state.workspace = this.state.workspaces.find(w => w.id === wanted) || this.state.workspaces[0] || null;
     } catch (err) {
-      if (this.isRateLimited(err)) {
-        this.toast('Rate limited — try again in a moment', 'warning');
-      } else {
-        this.state.workspaces = [];
-      }
+      // Keep what is on screen: a failed request does not mean there are no workspaces.
+      this.toast(`Could not load workspaces: ${this.errorText(err)}`, 'error');
     }
     this.renderWorkspaceSelect();
   },
@@ -176,30 +215,44 @@ const App = {
   },
 
   async loadPeersAndSessions() {
+    try {
+      await Promise.all([this.loadPeers(), this.loadSessions()]);
+    } catch (err) {
+      this.toast(`Could not load peers and sessions: ${this.errorText(err)}`, 'error');
+    }
+  },
+
+  /* Loaders throw on failure and ignore an answer for a workspace no longer selected. */
+  async loadPeers() {
     const ws = this.state.workspace;
     if (!ws) return;
-    try {
-      const [peers, sessions] = await Promise.all([
-        this.api(`workspaces/${ws.id}/peers/list`, { body: {} }),
-        this.api(`workspaces/${ws.id}/sessions/list/all`, { body: {} }),
-      ]);
-      this.state.peers = peers.items || [];
-      this.state.sessions = sessions.sessions || [];
-    } catch (err) {
-      if (this.isRateLimited(err)) {
-        this.toast('Rate limited — try again in a moment', 'warning');
-      } else {
-        this.state.peers = [];
-        this.state.sessions = [];
-      }
-    }
+    const [data, hidden] = await Promise.all([
+      this.api(`workspaces/${ws.id}/peers/list/all`, { body: {} }),
+      // If this fails, keep hiding what was hidden before.
+      this.api('soft-delete/list', { method: 'GET' }).catch(() => null),
+    ]);
+    if (this.state.workspace !== ws) return;
+    const ids = (items) => (items || []).filter(x => x.workspace_id === ws.id).map(x => x.id);
+    if (hidden) this.state.hidden = { peers: ids(hidden.peers), messages: ids(hidden.messages) };
+    this.state.peers = (data.peers || []).filter(p => !this.state.hidden.peers.includes(p.id));
+  },
+
+  async loadSessions() {
+    const ws = this.state.workspace;
+    if (!ws) return;
+    const data = await this.api(`workspaces/${ws.id}/sessions/list/all`, { body: {} });
+    if (this.state.workspace === ws) this.state.sessions = data.sessions || [];
   },
 
   renderTab(tab) {
     // Clean up Honcho log stream when re-rendering (DOM will be cleared)
     HonchoLogs.stop();
-    const main = document.getElementById('main-content');
-    main.innerHTML = '';
+    ChatTab.stop();
+    // A new element per render: a slow request of the previous tab then writes
+    // into a detached element instead of over the tab now shown.
+    const main = document.createElement('div');
+    main.className = 'tab-view';
+    document.getElementById('main-content').replaceChildren(main);
     switch (tab) {
       case 'overview': OverviewTab.render(main); break;
       case 'peers': PeersTab.render(main); break;
@@ -215,34 +268,59 @@ const App = {
     }
   },
 
-  async api(path, opts = {}) {
+  /* Every request goes through here, so every request carries the sign-in token.
+     Returns the raw Response; throws an Error with .status when it is not ok. */
+  async request(path, opts = {}) {
     const method = opts.method || 'POST';
-    const isFormData = typeof FormData !== 'undefined' && opts.body instanceof FormData;
-    const fetchOpts = {
-      method,
-      headers: isFormData ? {} : { 'Content-Type': 'application/json' },
-      // Bypass the HTTP cache for every request so polls always see fresh
-      // data. Safe to set unconditionally — `no-store` is a no-op for
-      // non-cacheable methods/responses (e.g. POST).
-      cache: 'no-store',
-    };
+    const isFormData = opts.body instanceof FormData;
+    const headers = isFormData ? {} : { 'Content-Type': 'application/json' };
     const token = localStorage.getItem('hombre_auth_token');
-    if (token) {
-      fetchOpts.headers['Authorization'] = `Bearer ${token}`;
-    }
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const fetchOpts = { method, headers, cache: 'no-store', signal: opts.signal };
     if (opts.body !== undefined && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
       fetchOpts.body = isFormData ? opts.body : JSON.stringify(opts.body);
     }
     const r = await fetch(`/api/${path}`, fetchOpts);
     if (!r.ok) {
       let msg = `API error: ${r.status}`;
-      try { const e = await r.json(); msg = e.detail || e.error || msg; } catch {}
+      try {
+        const e = await r.json();
+        const d = e.detail || e.error;
+        // FastAPI validation errors are a list of {loc, msg}
+        if (Array.isArray(d)) msg = d.map(x => `${(x.loc || []).slice(1).join('.')}: ${x.msg}`).join('; ');
+        else if (d) msg = String(d);
+      } catch {}
       const err = new Error(msg);
       err.status = r.status;
       throw err;
     }
+    return r;
+  },
+
+  async api(path, opts = {}) {
+    const r = await this.request(path, opts);
     if (r.status === 204 || r.status === 205) return null;
     return r.json();
+  },
+
+  /* Calls onData with the data of each server-sent event until the stream ends. */
+  async readEvents(response, onData) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const take = (line) => {
+      line = line.replace(/\r$/, '');
+      if (line.startsWith('data:')) onData(line.slice(5).replace(/^ /, ''));
+      else if (line && !/^(:|event:|id:|retry:)/.test(line)) onData(line); // plain text body
+    };
+    for (;;) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split('\n');
+      buffer = done ? '' : lines.pop();
+      lines.forEach(take);
+      if (done) return;
+    }
   },
 
   /* ─── Auth Methods ─── */
@@ -299,6 +377,9 @@ const App = {
       this.updateAuthUI();
       Modal.close();
       this.toast('Signed in successfully', 'success');
+      // Nothing could be loaded before signing in.
+      await this.loadWorkspaces();
+      await this.selectWorkspace(this.state.workspace);
     } catch (e) {
       this.toast(`Login failed: ${e.message}`, 'error');
     }
@@ -333,13 +414,12 @@ const App = {
     const container = document.getElementById('auth-section');
     if (!container) return;
 
-    if (!this.state.supabaseConfigured || !this.state.user) {
-      container.innerHTML = '';
-      container.classList.add('hidden');
+    container.classList.toggle('hidden', !this.state.supabaseConfigured);
+    if (!this.state.supabaseConfigured) return;
+    if (!this.state.user) {
+      container.innerHTML = '<button class="btn btn-primary btn-sm w-full" data-action="show-login">Sign In</button>';
       return;
     }
-
-    container.classList.remove('hidden');
 
     const email = typeof this.state.user === 'string'
       ? this.state.user
@@ -421,8 +501,9 @@ const App = {
   },
 
   /* ─── Error Helpers ─── */
-  isRateLimited(err) {
-    return err && err.message && err.message.includes('API error: 429');
+  errorText(err) {
+    if (err?.status === 429) return 'too many requests, try again in a moment';
+    return err?.message || 'unknown error';
   },
 
   /* ─── Toast Notifications ─── */
@@ -451,7 +532,9 @@ const App = {
     if (!ws) return;
     try {
       await this.api('soft-delete', { body: { type, id, workspace_id: ws.id } });
-      this.toast(`${type.charAt(0).toUpperCase() + type.slice(1)} deleted`, 'success');
+      const list = this.state.hidden[`${type}s`];
+      if (list && !list.includes(id)) list.push(id);
+      this.toast(`${type.charAt(0).toUpperCase() + type.slice(1)} hidden in Hombre`, 'success');
       return true;
     } catch (e) {
       this.toast(`Delete failed: ${e.message}`, 'error');
@@ -459,24 +542,45 @@ const App = {
     }
   },
 
+  /* Line under a list that says how many items are hidden and brings them back. */
+  hiddenNote(type, count) {
+    if (!count) return '';
+    return `<div class="text-xs text-muted mt-3">${count} hidden ${type}${count === 1 ? '' : 's'}
+      <button class="btn btn-ghost btn-sm" data-action="restore-hidden" data-id="${type}">Show again</button></div>`;
+  },
+
+  async restoreHidden(type, ids) {
+    const ws = this.state.workspace;
+    const hidden = this.state.hidden;
+    let restored = 0;
+    try {
+      for (const id of [...ids]) {
+        try {
+          await this.api('soft-delete/restore', { body: { type, id, workspace_id: ws.id } });
+        } catch (e) {
+          if (e.status !== 404) throw e; // 404: already restored elsewhere
+        }
+        hidden[`${type}s`] = hidden[`${type}s`].filter(x => x !== id);
+        restored += 1;
+      }
+      this.toast(`${restored} ${type}${restored === 1 ? '' : 's'} restored`, 'success');
+    } catch (e) {
+      this.toast(`Restored ${restored} of ${ids.length}: ${this.errorText(e)}`, 'error');
+    }
+    if (this.state.workspace !== ws) return;
+    await this.loadPeersAndSessions();
+    this.renderTab(this.state.activeTab);
+  },
+
   /* ─── Sync Indicator (Sidebar) ─── */
-  _syncIndicatorTimer: null,
-  _syncIndicatorTickTimer: null,
-  _syncIndicatorLastUpdate: null,
-  _syncIndicatorPrevPending: null,
-  _syncIndicatorInFlight: false,
-  _syncIndicatorFailureStreak: 0,
+  _syncTimer: null,       // next refresh
+  _syncTickTimer: null,   // "updated Xs ago" label
+  _syncRequest: null,     // newest refresh; an older one's answer is dropped
+  _syncLastUpdate: null,
+  _syncFailures: 0,
 
   initSyncIndicator() {
-    // Tear down any prior instance — safe to call multiple times
-    if (this._syncIndicatorTimer) {
-      clearInterval(this._syncIndicatorTimer);
-      this._syncIndicatorTimer = null;
-    }
-    if (this._syncIndicatorTickTimer) {
-      clearInterval(this._syncIndicatorTickTimer);
-      this._syncIndicatorTickTimer = null;
-    }
+    clearInterval(this._syncTickTimer);
     const existing = document.getElementById('sidebar-sync-indicator');
     if (existing) existing.remove();
 
@@ -529,37 +633,19 @@ const App = {
       else if (action === 'sync-refresh') this.refreshSyncIndicator();
     });
 
-    // Reset state
-    this._syncIndicatorLastUpdate = null;
-    this._syncIndicatorPrevPending = null;
-    this._syncIndicatorInFlight = false;
-    this._syncIndicatorFailureStreak = 0;
-    this._syncIndicatorCurrentIntervalMs = 30000;
-
-    // Initial fetch (so the user sees something change immediately)
     this.refreshSyncIndicator();
-
-    // Periodic full refresh — fetches latest from the server every 30s.
-    // The cadence adapts: if the backend is unreachable the interval backs
-    // off (60s → 120s → capped at 120s) to keep the browser console quiet
-    // and avoid hammering a down server. A successful check resets to 30s.
-    this._syncIndicatorTimer = setInterval(() => this.refreshSyncIndicator(), 30000);
-
-    // 1s UI tick — keeps the "X seconds ago" label alive so the user can
-    // see at a glance that the indicator is doing something, even between
-    // network refreshes.
-    this._syncIndicatorTickTimer = setInterval(() => this._tickSyncIndicator(), 1000);
+    this._syncTickTimer = setInterval(() => this._tickSyncIndicator(), 1000);
   },
 
   _tickSyncIndicator() {
     const el = document.getElementById('sidebar-sync-updated');
     if (!el) return;
-    if (!this._syncIndicatorLastUpdate) {
+    if (!this._syncLastUpdate) {
       el.textContent = 'Updating…';
       el.classList.add('is-stale');
       return;
     }
-    const ageSec = Math.floor((Date.now() - this._syncIndicatorLastUpdate) / 1000);
+    const ageSec = Math.floor((Date.now() - this._syncLastUpdate) / 1000);
     let label;
     if (ageSec < 5) label = 'just now';
     else if (ageSec < 60) label = `${ageSec}s ago`;
@@ -568,168 +654,81 @@ const App = {
     el.classList.toggle('is-stale', ageSec > 60);
   },
 
-  _rescheduleSyncIndicator(intervalMs) {
-    if (this._syncIndicatorCurrentIntervalMs === intervalMs) return;
-    this._syncIndicatorCurrentIntervalMs = intervalMs;
-    if (this._syncIndicatorTimer) {
-      clearInterval(this._syncIndicatorTimer);
-      this._syncIndicatorTimer = setInterval(() => this.refreshSyncIndicator(), intervalMs);
+  /* Asks Honcho for the queue status and shows it. That one request also tells
+     whether Hombre and Honcho can be reached. */
+  async refreshSyncIndicator() {
+    const indicator = document.getElementById('sidebar-sync-indicator');
+    if (!indicator) return;
+    clearTimeout(this._syncTimer);
+    const ws = this.state.workspace;
+    const request = this._syncRequest = {};
+    const busy = (on) => {
+      indicator.classList.toggle('is-loading', on);
+      document.getElementById('sidebar-sync-refresh-btn').classList.toggle('is-loading', on);
+    };
+
+    let view;
+    if (!ws) {
+      view = { conn: 'no-workspace', sync: 'no-workspace', counts: 'Select a workspace to begin' };
+    } else {
+      busy(true);
+      try {
+        view = this._syncView(await this.api(`sync/status/${ws.id}`, { method: 'GET' }));
+      } catch (err) {
+        view = this._syncErrorView(err);
+      }
     }
+    if (this._syncRequest !== request) return; // a newer refresh took over
+    busy(false);
+
+    this._setIndicatorState('conn', view.conn);
+    this._setIndicatorState('sync', view.sync, view);
+    const fill = document.getElementById('sidebar-sync-progress-fill');
+    fill.style.width = `${(view.pct ?? 0).toFixed(1)}%`;
+    fill.classList.toggle('is-pending', view.sync === 'syncing');
+    fill.classList.toggle('is-done', view.sync === 'all-synced' || view.sync === 'failed-units');
+    document.getElementById('sidebar-sync-progress-pct').textContent = view.pct === undefined ? '—' : `${Math.round(view.pct)}%`;
+    const counts = document.getElementById('sidebar-sync-progress-counts');
+    if (counts.textContent !== view.counts) {
+      counts.textContent = view.counts;
+      counts.classList.remove('pulse-update');
+      void counts.offsetWidth; // restart the animation
+      counts.classList.add('pulse-update');
+    }
+
+    // 30s; while failing 60s, then 120s.
+    this._syncFailures = view.failed_request ? this._syncFailures + 1 : 0;
+    if (!view.failed_request) this._syncLastUpdate = Date.now();
+    this._tickSyncIndicator();
+    this._syncTimer = setTimeout(() => this.refreshSyncIndicator(), 30000 * Math.min(4, 2 ** this._syncFailures));
   },
 
-  async refreshSyncIndicator() {
-    const ws = this.state.workspace;
-    const indicator = document.getElementById('sidebar-sync-indicator');
-    const connIcon = document.getElementById('sidebar-conn-icon');
-    const connDot = document.getElementById('sidebar-conn-dot');
-    const connText = document.getElementById('sidebar-conn-text');
-    const syncIcon = document.getElementById('sidebar-sync-icon');
-    const syncDot = document.getElementById('sidebar-sync-dot');
-    const syncText = document.getElementById('sidebar-sync-text');
-    const progressFill = document.getElementById('sidebar-sync-progress-fill');
-    const progressPct = document.getElementById('sidebar-sync-progress-pct');
-    const progressCounts = document.getElementById('sidebar-sync-progress-counts');
-    const refreshBtn = document.getElementById('sidebar-sync-refresh-btn');
-    if (!connDot || !syncDot) return;
+  _syncView(data) {
+    const n = (key) => parseInt(data[key] ?? 0, 10) || 0;
+    const total = n('total_work_units');
+    const completed = n('completed_work_units');
+    const pending = n('pending_work_units');
+    // Honcho v3.9.0+ counts failed units apart from completed ones and keeps
+    // them in the total (30 days by default). Older servers omit the field.
+    const failed = n('failed_work_units');
+    const sync = pending || n('in_progress_work_units') ? 'syncing'
+      : failed ? 'failed-units'
+      : total ? 'all-synced' : 'idle';
+    return {
+      conn: 'connected', sync, failed,
+      pct: total ? Math.min(100, ((completed + failed) / total) * 100) : undefined,
+      counts: total
+        ? `${completed} / ${total}  ·  ${pending} pending${failed ? `  ·  ${failed} failed` : ''}`
+        : 'No work queued',
+    };
+  },
 
-    // Prevent overlapping requests
-    if (this._syncIndicatorInFlight) return;
-    this._syncIndicatorInFlight = true;
-
-    // Loading state — gives the user immediate feedback that work is happening
-    if (refreshBtn) refreshBtn.classList.add('is-loading');
-    if (indicator) indicator.classList.add('is-loading');
-
-    try {
-      if (!ws) {
-        this._setIndicatorState('conn', 'no-workspace');
-        this._setIndicatorState('sync', 'no-workspace');
-        if (progressFill) {
-          progressFill.style.width = '0%';
-          progressFill.classList.remove('is-pending', 'is-done');
-        }
-        if (progressPct) progressPct.textContent = '—';
-        if (progressCounts) progressCounts.textContent = 'Select a workspace to begin';
-        this._syncIndicatorLastUpdate = Date.now();
-        return;
-      }
-
-      // Row 1: Check Honcho health (connection status)
-      // We explicitly build the URL from window.location.origin instead of
-      // using a bare relative path. In normal deployments these are identical,
-      // but if the page is being served through a reverse proxy / tunnel that
-      // only forwards certain prefixes, the explicit origin keeps the request
-      // routed to whatever served the page rather than letting a service
-      // worker, <base> tag, or a misbehaving proxy intercept the resolution.
-      // We also short-circuit when the browser knows it's offline so we
-      // don't spam ERR_CONNECTION_REFUSED into the console on every tick.
-      let connected = false;
-      if (navigator.onLine === false) {
-        connected = false;
-      } else {
-        try {
-          const hr = await fetch(`${window.location.origin}/api/health`, { cache: 'no-store' });
-          const hd = await hr.json();
-          connected = hd.status === 'ok';
-        } catch {
-          connected = false;
-        }
-      }
-
-      if (connected) {
-        this._setIndicatorState('conn', 'connected');
-        // Reset backoff on any successful health probe.
-        if (this._syncIndicatorFailureStreak > 0) {
-          this._syncIndicatorFailureStreak = 0;
-          this._rescheduleSyncIndicator(30000);
-        }
-      } else {
-        // navigator.onLine === false is the only reliable "client is offline"
-        // signal; otherwise assume the server is the unreachable party.
-        // Offline uses the neutral gray state; Unreachable uses the red
-        // error state (different conditions, different affordances).
-        this._setIndicatorState('conn', navigator.onLine === false ? 'offline' : 'unreachable');
-        // Back off: 30s → 60s → 120s (capped). Keeps the console from
-        // drowning in ERR_CONNECTION_REFUSED lines when the backend is down.
-        this._syncIndicatorFailureStreak += 1;
-        const next = Math.min(120000, 30000 * Math.pow(2, Math.min(2, this._syncIndicatorFailureStreak - 1)));
-        this._rescheduleSyncIndicator(next);
-      }
-
-      // Row 2: Check sync queue status
-      if (!connected) {
-        this._setIndicatorState('sync', 'offline');
-        if (progressFill) {
-          progressFill.style.width = '0%';
-          progressFill.classList.remove('is-pending', 'is-done');
-        }
-        if (progressPct) progressPct.textContent = '—';
-        if (progressCounts) progressCounts.textContent = 'Backend unreachable';
-        return;
-      }
-
-      const data = await this.api(`sync/status/${ws.id}`, { method: 'GET' });
-      const totalPending = parseInt(data.pending_work_units ?? 0, 10) || 0;
-      const totalCompleted = parseInt(data.completed_work_units ?? 0, 10) || 0;
-      const totalWork = parseInt(data.total_work_units ?? 0, 10) || 0;
-
-      // Status line — choose state, then build the text via the helper.
-      if (totalPending > 0) {
-        this._setIndicatorState('sync', 'syncing', { pending: totalPending });
-      } else if (totalWork > 0) {
-        this._setIndicatorState('sync', 'all-synced');
-      } else {
-        this._setIndicatorState('sync', 'idle');
-      }
-
-      // Progress bar
-      const pct = totalWork > 0
-        ? Math.max(0, Math.min(100, (totalCompleted / totalWork) * 100))
-        : 0;
-      if (progressFill) {
-        progressFill.style.width = `${pct.toFixed(1)}%`;
-        progressFill.classList.toggle('is-pending', totalPending > 0);
-        progressFill.classList.toggle('is-done', totalPending === 0 && totalWork > 0);
-      }
-      if (progressPct) {
-        progressPct.textContent = totalWork > 0 ? `${Math.round(pct)}%` : '—';
-      }
-      if (progressCounts) {
-        progressCounts.textContent = totalWork > 0
-          ? `${totalCompleted} / ${totalWork}  ·  ${totalPending} pending`
-          : 'No work queued';
-      }
-
-      // Pulse the counts line if the pending value actually changed —
-      // this is the most important affordance: it tells the user
-      // "yes, something just updated, the sync is making progress."
-      if (
-        this._syncIndicatorPrevPending !== null &&
-        this._syncIndicatorPrevPending !== totalPending &&
-        progressCounts
-      ) {
-        progressCounts.classList.remove('pulse-update');
-        // Force reflow so the animation restarts even when the class is re-added
-        void progressCounts.offsetWidth;
-        progressCounts.classList.add('pulse-update');
-      }
-      this._syncIndicatorPrevPending = totalPending;
-
-      this._syncIndicatorLastUpdate = Date.now();
-    } catch (err) {
-      this._setIndicatorState('sync', 'error');
-      if (progressFill) {
-        progressFill.style.width = '0%';
-        progressFill.classList.remove('is-pending', 'is-done');
-      }
-      if (progressPct) progressPct.textContent = '—';
-      if (progressCounts) progressCounts.textContent = 'Failed to check sync status';
-    } finally {
-      this._syncIndicatorInFlight = false;
-      if (refreshBtn) refreshBtn.classList.remove('is-loading');
-      if (indicator) indicator.classList.remove('is-loading');
-      this._tickSyncIndicator();
-    }
+  _syncErrorView(err) {
+    const view = (conn, sync, counts) => ({ conn, sync, counts, failed_request: true });
+    if (navigator.onLine === false) return view('offline', 'offline', 'You are offline');
+    if (!err.status) return view('unreachable', 'offline', 'Hombre is unreachable');
+    if ([502, 503, 504].includes(err.status)) return view('honcho-down', 'offline', 'Honcho is unreachable');
+    return view('connected', 'error', `Sync status: ${this.errorText(err)}`);
   },
 
   /* Centralized state setter for the two sidebar rows (conn, sync).
@@ -739,6 +738,7 @@ const App = {
     conn: {
       'no-workspace': { dot: 'is-idle',     icon: 'is-idle',     glyph: '○', text: 'No workspace' },
       'connected':    { dot: 'is-blue',     icon: 'is-synced',   glyph: '✓', text: 'Connected' },
+      'honcho-down':  { dot: 'is-error',    icon: 'is-error',    glyph: '⚠', text: 'Honcho unreachable' },
       'unreachable':  { dot: 'is-error',    icon: 'is-error',    glyph: '⚠', text: 'Unreachable' },
       'offline':      { dot: 'is-offline',  icon: 'is-offline',  glyph: '⚠', text: 'Offline' },
     },
@@ -746,6 +746,7 @@ const App = {
       'no-workspace': { dot: 'is-idle',     icon: 'is-idle',     glyph: '○', text: 'No workspace' },
       'syncing':      { dot: 'is-amber',    icon: 'is-syncing',  glyph: '⟳', text: 'Syncing' },
       'all-synced':   { dot: 'is-blue',     icon: 'is-synced',   glyph: '✓', text: 'All synced' },
+      'failed-units': { dot: 'is-amber',    icon: 'is-error',    glyph: '⚠', text: (ctx) => `Done, ${ctx.failed} failed` },
       'idle':         { dot: 'is-idle',     icon: 'is-idle',     glyph: '○', text: 'Idle' },
       'offline':      { dot: 'is-offline',  icon: 'is-offline',  glyph: '⚠', text: 'Offline' },
       'error':        { dot: 'is-error',    icon: 'is-error',    glyph: '⚠', text: 'Sync error' },
@@ -795,6 +796,7 @@ const Modal = {
 
     const body = document.createElement('div');
     body.className = 'modal-body';
+    if (bodyParts instanceof Node) bodyParts = [bodyParts];
     if (typeof bodyParts === 'string') {
       const p = document.createElement('p');
       p.textContent = bodyParts;
@@ -818,7 +820,13 @@ const Modal = {
     confirmBtn.textContent = confirmText;
     confirmBtn.addEventListener('click', async () => {
       confirmBtn.disabled = true;
-      try { await onConfirm(); } finally { confirmBtn.disabled = false; }
+      try {
+        await onConfirm();
+      } catch (e) {
+        App.toast(App.errorText(e), 'error');
+      } finally {
+        confirmBtn.disabled = false;
+      }
     });
     actions.appendChild(confirmBtn);
 
@@ -830,13 +838,13 @@ const Modal = {
     if (input) {
       input.focus();
       input.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') onConfirm();
+        if (e.key === 'Enter') confirmBtn.click(); // disabled while running, so no double submit
       });
     }
   },
 
-  confirm(title, bodyParts, onConfirm) {
-    this.show(title, bodyParts, onConfirm, { confirmText: 'Delete', confirmClass: 'btn btn-danger' });
+  confirm(title, bodyParts, onConfirm, confirmText = 'Delete') {
+    this.show(title, bodyParts, onConfirm, { confirmText, confirmClass: 'btn btn-danger' });
   },
 
   close() {
@@ -862,6 +870,7 @@ const ExportImport = {
       a.download = `hombre-export-${wsId}-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
+      if (data.warnings?.length) App.toast(`Export is incomplete: ${data.warnings.length} session(s) could not be read. See "warnings" in the file.`, 'warning');
 
       if (btn) {
         btn.textContent = 'Exported!';
@@ -986,14 +995,14 @@ const ExportImport = {
             <strong>${result.imported.sessions_created.length}</strong> sessions created,
             <strong>${result.imported.sessions_skipped.length}</strong> skipped
           </div>
-          ${result.imported.errors.length > 0 ? `<div class="mb-2" style="color:var(--destructive)">${result.imported.errors.length} errors</div>` : ''}
+          ${result.imported.errors.length > 0 ? `<div class="mb-2" style="color:var(--destructive)">${result.imported.errors.length} errors<br>${result.imported.errors.slice(0, 5).map(x => App.escapeHtml(x)).join('<br>')}</div>` : ''}
           ${notesHtml}
         `;
         resultParts.push(resultDiv);
 
         Modal.show('Import Complete', resultParts, () => {
           Modal.close();
-          App.loadWorkspaces().then(() => App.renderTab(App.state.activeTab));
+          App.loadWorkspaces().then(() => App.selectWorkspace(App.state.workspace));
         }, { confirmText: 'Done' });
       }
     }, { confirmText: 'Import', confirmClass: 'btn btn-primary' });
@@ -1006,7 +1015,7 @@ const OverviewTab = {
     el.innerHTML = `
       <div class="tab-header">
         <h2>Overview</h2>
-        <p>Workspace summary and health status</p>
+        <p>What is stored and what happened last</p>
       </div>
       <div class="loading-overlay"><div class="spinner"></div> Loading...</div>
     `;
@@ -1014,62 +1023,69 @@ const OverviewTab = {
     const ws = App.state.workspace;
     if (!ws) {
       el.innerHTML = `
-        <div class="tab-header"><h2>Overview</h2><p>Workspace summary and health status</p></div>
+        <div class="tab-header"><h2>Overview</h2></div>
         <div class="empty-state">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
           <h3>No workspaces found</h3>
-          <p>Make sure your Honcho server is running at localhost:8000</p>
+          <p>Create one with "+ New", or check the connection status in the sidebar</p>
         </div>`;
       return;
     }
 
-    let peerCount = 0, sessionCount = 0, conclusionCount = 0;
-    try {
-      const [peersData, sessionsData] = await Promise.all([
-        App.api(`workspaces/${ws.id}/peers/list`, { body: {} }),
-        App.api(`workspaces/${ws.id}/sessions/list/all`, { body: {} }),
-      ]);
-      peerCount = (peersData.items || []).length;
-      sessionCount = (sessionsData.sessions || []).length;
-      const conclusions = await App.api(`workspaces/${ws.id}/conclusions/list`, { body: {} });
-      conclusionCount = conclusions.total || 0;
-    } catch {}
+    // Each part fails on its own: null shows as unavailable, never as zero.
+    const list = (kind, query) => App.api(`workspaces/${ws.id}/${kind}/list?${query}`, { body: {} }).catch(() => null);
+    const [peers, sessions, conclusions, dreams, queue] = await Promise.all([
+      list('peers', 'size=1'),
+      list('sessions', 'size=5&reverse=true'),
+      list('conclusions', 'size=1'),
+      list('dreams', 'size=5'),
+      App.api(`sync/status/${ws.id}`, { method: 'GET' }).then(d => App._syncView(d), () => null),
+    ]);
+    if (!el.isConnected) return;
+
+    const stat = (tab, label, data) => `
+        <a class="stat-card" href="${App.href(tab)}">
+          <div class="stat-label">${label}</div>
+          <div class="stat-value">${data?.total ?? '—'}</div>
+        </a>`;
+    const recent = (title, tab, data, empty, row) => `
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">${title}</div>
+            <a class="text-xs" href="${App.href(tab)}">View all</a>
+          </div>
+          ${!data ? '<div class="text-sm text-muted">Not available from this Honcho server right now</div>'
+            : data.items?.length ? `<div class="recent-list">${data.items.map(row).join('')}</div>`
+            : `<div class="text-sm text-muted">${empty}</div>`}
+        </div>`;
 
     el.innerHTML = `
       <div class="tab-header">
         <h2>Overview</h2>
-        <p>Workspace summary and health status</p>
+        <p>What is stored in <code>${App.escapeHtml(ws.id)}</code> and what happened last</p>
       </div>
       <div class="stats-grid">
+        ${stat('peers', 'Peers', peers)}
+        ${stat('sessions', 'Sessions', sessions)}
+        ${stat('conclusions', 'Conclusions', conclusions)}
         <div class="stat-card">
-          <div class="stat-label">Workspace</div>
-          <div class="stat-value" style="font-size:16px">${App.escapeHtml(ws.id)}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Peers</div>
-          <div class="stat-value">${peerCount}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Sessions</div>
-          <div class="stat-value">${sessionCount}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Conclusions</div>
-          <div class="stat-value">${conclusionCount}</div>
+          <div class="stat-label">Background work</div>
+          <div class="stat-value ${queue?.failed ? 'is-failed' : ''}">${!queue ? '—' : queue.failed ? `${queue.failed} failed` : queue.sync === 'syncing' ? 'Running' : 'Up to date'}</div>
+          <div class="text-xs text-muted">${queue ? App.escapeHtml(queue.counts) : 'Status unavailable'}</div>
+          ${queue?.failed ? `<a class="text-xs" href="${App.href('logs')}">Open logs</a>` : ''}
         </div>
       </div>
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">Export / Import</div>
-            <div class="card-subtitle">Backup and restore workspace data</div>
-          </div>
-        </div>
-        <div class="flex gap-2 p-3">
-          <button class="btn btn-primary" id="export-workspace-btn">Export Workspace</button>
-          <button class="btn btn-ghost" id="import-workspace-btn">Import Workspace</button>
-          <input type="file" id="import-file-input" accept=".json" style="display:none">
-        </div>
+      <div class="overview-columns">
+        ${recent('Newest sessions', 'sessions', sessions, 'No sessions yet', s => `
+          <a class="recent-item" href="${App.href('messages', s.id)}">
+            <code>${App.escapeHtml(s.id)}</code>
+            <span class="text-xs text-muted">${App.formatDateTime(s.created_at)}</span>
+          </a>`)}
+        ${recent('Latest dreams', 'dreams', dreams, 'No dreams yet. They run after enough new conclusions.', r => `
+          <a class="recent-item" href="${App.href('dreams')}">
+            <span><code>${App.escapeHtml(r.observer_id)}</code> ${DreamsTab.statusBadge(r.status)}</span>
+            <span class="text-xs text-muted">${App.formatDateTime(r.started_at)}</span>
+          </a>`)}
       </div>
       <div class="card">
         <div class="card-header">
@@ -1095,6 +1111,19 @@ const OverviewTab = {
           </table>
         </div>
       </div>
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">Export / Import</div>
+            <div class="card-subtitle">Backup and restore workspace data</div>
+          </div>
+        </div>
+        <div class="flex gap-2 p-3">
+          <button class="btn btn-primary" id="export-workspace-btn">Export Workspace</button>
+          <button class="btn btn-ghost" id="import-workspace-btn">Import Workspace</button>
+          <input type="file" id="import-file-input" accept=".json" style="display:none">
+        </div>
+      </div>
     `;
 
     el.querySelectorAll('[data-action="delete-workspace"]').forEach(btn => {
@@ -1105,11 +1134,8 @@ const OverviewTab = {
             await App.api(`workspaces/${wsId}`, { method: 'DELETE' });
             Modal.close();
             App.state.workspaces = App.state.workspaces.filter(w => w.id !== wsId);
-            if (App.state.workspace?.id === wsId) {
-              App.state.workspace = App.state.workspaces[0] || null;
-            }
-            App.renderWorkspaceSelect();
-            App.renderTab(App.state.activeTab);
+            const current = App.state.workspace;
+            await App.selectWorkspace(current?.id === wsId ? App.state.workspaces[0] || null : current);
           } catch (e) {
             Modal.close();
             App.toast(`Delete failed: ${e.message}`, 'error');
@@ -1161,9 +1187,12 @@ const PeersTab = {
     if (!ws) { el.innerHTML = '<div class="empty-state"><h3>No workspace selected</h3></div>'; return; }
 
     try {
-      const data = await App.api(`workspaces/${ws.id}/peers/list`, { body: {} });
-      App.state.peers = data.items || [];
-    } catch { App.state.peers = []; }
+      await App.loadPeers();
+    } catch (e) {
+      el.innerHTML = `<div class="tab-header"><h2>Peers</h2></div><div class="empty-state"><h3>Failed to load peers</h3><p>${App.escapeHtml(App.errorText(e))}</p></div>`;
+      return;
+    }
+    if (!el.isConnected) return;
 
     if (App.state.peers.length === 0) {
       el.innerHTML = `
@@ -1176,7 +1205,7 @@ const PeersTab = {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
           <h3>No peers yet</h3>
           <p>Peers represent participants (humans or AI) in your workspace</p>
-        </div>`;
+        </div>${App.hiddenNote('peer', App.state.hidden.peers.length)}`;
       document.getElementById('create-peer-btn').addEventListener('click', () => this.createPeer());
       return;
     }
@@ -1198,46 +1227,119 @@ const PeersTab = {
           </div>
         </div>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Peer ID</th><th>Created</th><th></th></tr></thead>
-          <tbody>
-            ${App.state.peers.map(p => `
-              <tr class="clickable" data-peer="${App.escapeAttr(p.id)}">
-                <td><code>${App.escapeHtml(p.id)}</code></td>
-                <td class="mono">${App.formatDate(p.created_at)}</td>
-                <td class="flex gap-2">
-                  <button class="btn btn-ghost btn-sm" data-action="toggle-card" data-id="${App.escapeAttr(p.id)}">Card</button>
-                  <button class="btn-delete-inline" data-action="delete-peer" data-id="${App.escapeAttr(p.id)}" title="Delete peer">&times;</button>
-                </td>
-              </tr>
-              <tr class="hidden" id="peer-expand-${App.escapeHtml(p.id)}">
-                <td colspan="3">
-                  <div class="expand-content">
-                    <div class="flex gap-4">
-                      <div style="flex:1">
-                        <div class="text-xs font-medium text-muted mb-2">Representation</div>
-                        <div class="representation-box" id="peer-repr-${App.escapeHtml(p.id)}">
-                          <div class="loading-overlay"><div class="spinner"></div></div>
-                        </div>
-                      </div>
-                      <div style="flex:1">
-                        <div class="text-xs font-medium text-muted mb-2">Peer Card</div>
-                        <div id="peer-card-${App.escapeHtml(p.id)}">
-                          <div class="loading-overlay"><div class="spinner"></div></div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
+      <div class="peers-layout">
+        <div class="peers-list">
+          <input type="search" class="input mb-3" id="peer-filter" placeholder="Find a peer..." aria-label="Find a peer">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Peer ID</th><th>Created</th><th></th></tr></thead>
+              <tbody id="peer-rows">
+                ${App.state.peers.map(p => `
+                  <tr class="clickable" data-peer="${App.escapeAttr(p.id)}">
+                    <td><a href="${App.href('peers', p.id)}"><code>${App.escapeHtml(p.id)}</code></a>${p.merged_into ? ` <span class="badge badge-accent" title="Honcho linked this peer into another one">merged into ${App.escapeHtml(p.merged_into)}</span>` : ''}</td>
+                    <td class="mono">${App.formatDate(p.created_at)}</td>
+                    <td><button class="btn-delete-inline" data-action="delete-peer" data-id="${App.escapeAttr(p.id)}" title="Hide peer" aria-label="Hide peer ${App.escapeAttr(p.id)}">&times;</button></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+          <div class="text-sm text-muted mt-3 hidden" id="peer-filter-empty">No peer matches</div>
+          ${App.hiddenNote('peer', App.state.hidden.peers.length)}
+        </div>
+        <aside class="peer-panel hidden" id="peer-panel" aria-label="Peer details"></aside>
       </div>
     `;
 
     document.getElementById('create-peer-btn').addEventListener('click', () => this.createPeer());
+    const rows = document.getElementById('peer-rows');
+    rows.addEventListener('click', (e) => {
+      const row = e.target.closest('tr[data-peer]');
+      if (row && !e.target.closest('a, button')) App.go('peers', row.dataset.peer, ...App.state.routeArgs.slice(1, 2));
+    });
+    document.getElementById('peer-filter').addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      let shown = 0;
+      for (const row of rows.children) {
+        const match = row.dataset.peer.toLowerCase().includes(q);
+        row.classList.toggle('hidden', !match);
+        if (match) shown += 1;
+      }
+      document.getElementById('peer-filter-empty').classList.toggle('hidden', shown > 0);
+    });
+    this.showPanel();
+  },
+
+  /* ─── Peer panel: everything about one peer, next to the list ─── */
+
+  PANEL_TABS: { card: 'Card', conclusions: 'Conclusions', sessions: 'Sessions', chat: 'Chat' },
+
+  /* Shows what the URL asks for: #/peers/<id>/<panel tab>. */
+  showPanel() {
+    ChatTab.stop();
+    const [peerId, wanted] = App.state.routeArgs;
+    const panel = document.getElementById('peer-panel');
+    const known = App.state.peers.some(p => p.id === peerId);
+    if (peerId && !known) {
+      App.toast(`Peer "${peerId}" is hidden or not in this workspace`, 'warning');
+      App.noteRoute('peers');
+    }
+    panel.classList.toggle('hidden', !known);
+    document.querySelectorAll('#peer-rows tr').forEach(tr => tr.classList.toggle('is-selected', known && tr.dataset.peer === peerId));
+    if (!known) { panel.replaceChildren(); return; }
+
+    App.rememberPeer(peerId);
+    const tab = Object.hasOwn(this.PANEL_TABS, wanted || '') ? wanted : 'card';
+    panel.innerHTML = `
+      <div class="peer-panel-header">
+        <h3>${App.escapeHtml(peerId)}</h3>
+        <a class="btn btn-ghost btn-sm" href="${App.href('peers')}" aria-label="Close peer details">&times;</a>
+      </div>
+      <nav class="panel-tabs" aria-label="Peer details">
+        ${Object.entries(this.PANEL_TABS).map(([key, label]) =>
+          `<a href="${App.href('peers', peerId, key)}" ${key === tab ? 'class="active" aria-current="page"' : ''}>${label}</a>`).join('')}
+      </nav>
+      <div class="peer-panel-body"></div>
+    `;
+    const body = panel.querySelector('.peer-panel-body');
+    if (tab === 'card') this.renderCardTab(body, peerId);
+    else if (tab === 'conclusions') ConclusionsTab.mount(body, peerId);
+    else if (tab === 'sessions') this.renderSessionsTab(body, peerId);
+    else ChatTab.mount(body.appendChild(document.createElement('div')), peerId);
+  },
+
+  async renderCardTab(el, peerId) {
+    el.innerHTML = `
+      <div class="text-xs font-medium text-muted mb-2">Peer Card</div>
+      <div id="peer-card-${App.escapeAttr(peerId)}"></div>
+      <div class="text-xs font-medium text-muted mb-2" style="margin-top:20px">Representation</div>
+      <div class="representation-box"><div class="loading-overlay"><div class="spinner"></div></div></div>
+    `;
+    this.renderCardPanel(peerId);
+    const box = el.querySelector('.representation-box');
+    try {
+      const repr = await App.api(`workspaces/${App.state.workspace.id}/peers/${peerId}/representation`, { body: {} });
+      box.textContent = repr.representation || 'No representation yet';
+    } catch (e) {
+      box.textContent = `Failed to load: ${App.errorText(e)}`;
+    }
+  },
+
+  async renderSessionsTab(el, peerId) {
+    el.innerHTML = '<div class="loading-overlay"><div class="spinner"></div></div>';
+    try {
+      const data = await App.api(`workspaces/${App.state.workspace.id}/peers/${peerId}/sessions?size=50&reverse=true`, { body: {} });
+      const items = data.items || [];
+      el.innerHTML = items.length === 0 ? '<div class="text-sm text-muted">This peer is in no session</div>' : `
+        <div class="text-sm text-muted mb-3">${data.total ?? items.length} session${data.total === 1 ? '' : 's'}${data.total > items.length ? `, newest ${items.length} shown` : ''}</div>
+        <div class="recent-list">${items.map(s => `
+          <a class="recent-item" href="${App.href('messages', s.id)}">
+            <code>${App.escapeHtml(s.id)}</code>
+            <span class="text-xs text-muted">${App.formatDateTime(s.created_at)}</span>
+          </a>`).join('')}</div>`;
+    } catch (e) {
+      el.innerHTML = `<div class="text-sm text-muted">Failed to load sessions: ${App.escapeHtml(App.errorText(e))}</div>`;
+    }
   },
 
   createPeer() {
@@ -1257,28 +1359,19 @@ const PeersTab = {
       await App.api(`workspaces/${ws.id}/peers`, { body: { id } });
       Modal.close();
       await App.loadPeersAndSessions();
-      App.renderTab(App.state.activeTab);
+      App.noteRoute('peers', id);
+      App.renderTab('peers');
     });
   },
 
-  async deletePeer(id, btnEl) {
-    const ws = App.state.workspace;
-    Modal.confirm('Delete Peer', `Delete peer "${id}"? This will be removed locally (Honcho does not support native peer deletion).`, async () => {
-      const ok = await App.softDelete('peer', id);
-      if (ok) {
-        Modal.close();
-        // Gray out or hide the peer
-        const row = document.querySelector(`tr[data-peer="${id}"]`);
-        const expandRow = document.getElementById(`peer-expand-${id}`);
-        if (row) {
-          row.classList.add('peer-soft-deleted');
-          row.classList.remove('clickable');
-        }
-        if (expandRow) expandRow.classList.add('hidden');
-        // Remove from peers list so it won't show on re-render
-        App.state.peers = App.state.peers.filter(p => p.id !== id);
-      }
-    });
+  deletePeer(id) {
+    Modal.confirm('Hide Peer', `Hide peer "${id}"? Honcho cannot delete peers, so it stays there with its memory and only disappears from Hombre.`, async () => {
+      if (!await App.softDelete('peer', id)) return;
+      Modal.close();
+      App.state.peers = App.state.peers.filter(p => p.id !== id);
+      if (App.state.routeArgs[0] === id) App.noteRoute('peers');
+      App.renderTab(App.state.activeTab);
+    }, 'Hide');
   },
 
   openCompare() {
@@ -1359,31 +1452,6 @@ const PeersTab = {
     select2.addEventListener('change', () => loadPeer(select2.value, 'compare-pane-2'));
   },
 
-  async toggleCard(peerId) {
-    const expandRow = document.getElementById(`peer-expand-${peerId}`);
-    if (!expandRow) return;
-
-    if (!expandRow.classList.contains('hidden')) {
-      expandRow.classList.add('hidden');
-      return;
-    }
-
-    expandRow.classList.remove('hidden');
-
-    const ws = App.state.workspace;
-    const reprBox = document.getElementById(`peer-repr-${peerId}`);
-    const cardBox = document.getElementById(`peer-card-${peerId}`);
-
-    try {
-      const repr = await App.api(`workspaces/${ws.id}/peers/${peerId}/representation`, { body: {} });
-      reprBox.textContent = repr.representation || 'No representation yet';
-    } catch {
-      reprBox.textContent = 'Failed to load';
-    }
-
-    this.renderCardPanel(peerId);
-  },
-
   /* ─── Peer card: view / refresh / edit ─── */
 
   cardPath(peerId, target) {
@@ -1413,15 +1481,18 @@ const PeersTab = {
       </div>
       <div id="peer-card-body-${App.escapeAttr(peerId)}"><div class="loading-overlay"><div class="spinner"></div></div></div>
     `;
-    document.getElementById(`peer-card-target-${peerId}`).addEventListener('change', () => this.loadCard(peerId));
+    document.getElementById(`peer-card-target-${peerId}`).addEventListener('change', () => this.loadCard(peerId, true));
     document.getElementById(`peer-card-refresh-${peerId}`).addEventListener('click', () => this.refreshCard(peerId));
     document.getElementById(`peer-card-edit-${peerId}`).addEventListener('click', () => this.editCard(peerId));
     return this.loadCard(peerId);
   },
 
-  async loadCard(peerId) {
+  /* An open editor is left alone, unless closeEditor is set (Save, Cancel, other target). */
+  async loadCard(peerId, closeEditor = false) {
     const body = document.getElementById(`peer-card-body-${peerId}`);
     if (!body) return null;
+    if (closeEditor) body.innerHTML = '<div class="text-sm text-muted">Loading...</div>';
+    if (body.querySelector('textarea')) return null;
     const target = this.currentTarget(peerId);
     const workspaceId = App.state.workspace?.id;
     delete body.dataset.entries;
@@ -1491,7 +1562,7 @@ const PeersTab = {
     `;
     const ta = document.getElementById(`peer-card-text-${peerId}`);
     ta.value = entries.join('\n');
-    document.getElementById(`peer-card-cancel-${peerId}`).addEventListener('click', () => this.loadCard(peerId));
+    document.getElementById(`peer-card-cancel-${peerId}`).addEventListener('click', () => this.loadCard(peerId, true));
     document.getElementById(`peer-card-save-${peerId}`).addEventListener('click', async () => {
       const lines = ta.value.split('\n').map(l => l.trim()).filter(Boolean);
       try {
@@ -1502,7 +1573,7 @@ const PeersTab = {
         App.toast(`Save failed: ${e.message}`, 'error');
         return;
       }
-      this.loadCard(peerId);
+      this.loadCard(peerId, true);
     });
   }
 };
@@ -1522,9 +1593,12 @@ const SessionsTab = {
     if (!ws) { el.innerHTML = '<div class="empty-state"><h3>No workspace selected</h3></div>'; return; }
 
     try {
-      const data = await App.api(`workspaces/${ws.id}/sessions/list/all`, { body: {} });
-      App.state.sessions = data.sessions || [];
-    } catch { App.state.sessions = []; }
+      await App.loadSessions();
+    } catch (e) {
+      el.innerHTML = `<div class="tab-header"><h2>Sessions</h2></div><div class="empty-state"><h3>Failed to load sessions</h3><p>${App.escapeHtml(App.errorText(e))}</p></div>`;
+      return;
+    }
+    if (!el.isConnected) return;
 
     if (App.state.sessions.length === 0) {
       el.innerHTML = `
@@ -1608,9 +1682,9 @@ const SessionsTab = {
             Modal.close();
             App.state.sessions = App.state.sessions.filter(s => s.id !== sessionId);
             App.renderTab(App.state.activeTab);
-          } catch (e) {
+          } catch (err) {
             Modal.close();
-            App.toast(`Delete failed: ${e.message}`, 'error');
+            App.toast(`Delete failed: ${err.message}`, 'error');
           }
         });
       });
@@ -1660,7 +1734,7 @@ const SessionsTab = {
 
     try {
       const data = await App.api(`workspaces/${ws.id}/sessions/${sessionId}/messages/list`, { body: {} });
-      const messages = data.items || [];
+      const messages = (data.items || []).filter(m => !App.state.hidden.messages.includes(m.id));
 
       if (messages.length === 0) {
         msgBox.innerHTML = '<div class="text-sm text-muted">No messages in this session</div>';
@@ -1719,55 +1793,94 @@ const SessionsTab = {
 
 /* ─── Chat Tab ─── */
 const ChatTab = {
-  streaming: false,
+  _abort: null, // set while an answer is streaming
+
+  /* Leaving the tab ends the answer: there is nowhere left to show it. */
+  stop() {
+    this._abort?.abort();
+    this._abort = null;
+  },
 
   render(el) {
     el.innerHTML = `
       <div class="tab-header">
         <h2>Chat</h2>
-        <p>Dialectic query against a peer's representation</p>
+        <p>Ask Honcho what it knows about a peer</p>
       </div>
+      <div></div>
+    `;
+    this.mount(el.lastElementChild);
+  },
+
+  STARTERS: ['What do you know about this peer?', 'What does this peer like and dislike?', 'What has this peer been working on lately?'],
+
+  /* Builds the chat in *el*. With *fixedPeer* (the peer panel) the peer is given
+     and the options fold away; otherwise it can be picked beside the chat. */
+  mount(el, fixedPeer = '') {
+    const peerId = fixedPeer || App.startPeer();
+    const option = (value, selected) => `<option value="${App.escapeAttr(value)}" ${value === selected ? 'selected' : ''}>${App.escapeHtml(value)}</option>`;
+    const field = (id, label, control) => `<div class="chat-field"><label for="${id}">${label}</label>${control}</div>`;
+    const options = `
+      ${field('chat-session', 'Session', `<select class="input" id="chat-session">
+        <option value="">All sessions</option>
+        ${App.state.sessions.map(s => option(s.id)).join('')}
+      </select>`)}
+      ${field('chat-reasoning', 'Reasoning', `<select class="input" id="chat-reasoning">
+        ${['minimal', 'low', 'medium', 'high', 'max'].map(r => `<option value="${r}" ${r === 'low' ? 'selected' : ''}>${r[0].toUpperCase()}${r.slice(1)}</option>`).join('')}
+      </select>`)}
+      <div class="chat-field hidden" id="chat-as-of-wrap">
+        <label for="chat-as-of">Ask as of</label>
+        <input type="date" class="input" id="chat-as-of">
+        <div class="text-xs text-muted">Honcho treats this date as today. It does not limit which memories are read.</div>
+      </div>`;
+    el.className = fixedPeer ? 'chat-layout is-compact' : 'chat-layout';
+    el.innerHTML = `
       <div class="chat-container">
-        <div class="chat-controls">
-          <select class="input" id="chat-peer" aria-label="Select peer">
-            <option value="">Select peer...</option>
-            ${App.state.peers.map(p => `<option value="${App.escapeHtml(p.id)}">${App.escapeHtml(p.id)}</option>`).join('')}
-          </select>
-          <select class="input" id="chat-session" aria-label="Select session">
-            <option value="">All sessions (optional)</option>
-            ${App.state.sessions.map(s => `<option value="${App.escapeHtml(s.id)}">${App.escapeHtml(s.id)}</option>`).join('')}
-          </select>
-          <select class="input" id="chat-reasoning" style="max-width:150px" aria-label="Reasoning level">
-            <option value="low">Reasoning: Low</option>
-            <option value="minimal">Minimal</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-            <option value="max">Max</option>
-          </select>
-        </div>
-        <div class="chat-messages" id="chat-messages">
+        <div class="chat-messages" id="chat-messages" aria-live="polite">
           <div class="empty-state" style="padding:32px 0">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:32px;height:32px"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22z"/></svg>
             <h3>Ask a question</h3>
-            <p>Select a peer and type a question about them</p>
+            <div class="chat-starters">
+              ${this.STARTERS.map(q => `<button class="btn btn-ghost btn-sm" data-starter>${q}</button>`).join('')}
+            </div>
           </div>
         </div>
         <div class="chat-input-bar">
-          <input type="text" class="input" id="chat-input" placeholder="What do you want to know?" disabled aria-label="Chat message">
-          <button class="btn btn-primary" id="chat-send" data-action="send-chat" disabled>Send</button>
+          <input type="text" class="input" id="chat-input" placeholder="What do you want to know?" aria-label="Chat message">
+          <button class="btn btn-primary" id="chat-send" data-action="send-chat">Send</button>
         </div>
       </div>
+      ${fixedPeer
+        ? `<input type="hidden" id="chat-peer" value="${App.escapeAttr(peerId)}"><details class="chat-options"><summary>Options</summary>${options}</details>`
+        : `<aside class="chat-options" aria-label="Chat options">
+            ${field('chat-peer', 'Peer', `<select class="input" id="chat-peer">
+              ${App.state.peers.length ? '' : '<option value="">No peers yet</option>'}
+              ${App.state.peers.map(p => option(p.id, peerId)).join('')}
+            </select>`)}
+            ${options}
+          </aside>`}
     `;
+
+    // Older Honcho versions silently ignore as_of, so offer it only when supported.
+    App.api('honcho/capabilities', { method: 'GET' }).then(caps => {
+      if (caps?.features?.chat_as_of) {
+        document.getElementById('chat-as-of-wrap')?.classList.remove('hidden');
+      }
+    }).catch(() => {});
 
     const peerSelect = document.getElementById('chat-peer');
     const input = document.getElementById('chat-input');
     const sendBtn = document.getElementById('chat-send');
-
-    peerSelect.addEventListener('change', () => {
-      const enabled = peerSelect.value !== '';
-      input.disabled = !enabled;
-      sendBtn.disabled = !enabled;
+    input.disabled = sendBtn.disabled = !peerId;
+    el.querySelectorAll('[data-starter]').forEach(btn => {
+      btn.disabled = !peerId;
+      btn.addEventListener('click', () => { input.value = btn.textContent; this.send(); });
     });
+    if (!fixedPeer) {
+      peerSelect.addEventListener('change', () => {
+        App.rememberPeer(peerSelect.value);
+        App.go('chat', peerSelect.value); // a new conversation: answers about two peers must not mix
+      });
+    }
 
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !sendBtn.disabled) {
@@ -1778,19 +1891,21 @@ const ChatTab = {
   },
 
   async send() {
-    if (this.streaming) return;
+    if (this._abort) return;
 
     const peerId = document.getElementById('chat-peer').value;
     const sessionId = document.getElementById('chat-session').value || null;
     const reasoning = document.getElementById('chat-reasoning').value;
+    const asOf = document.getElementById('chat-as-of').value;
     const input = document.getElementById('chat-input');
     const query = input.value.trim();
     if (!query || !peerId) return;
 
     input.value = '';
     this.addMessage('user', query);
-    this.streaming = true;
-    document.getElementById('chat-send').disabled = true;
+    const abort = this._abort = new AbortController();
+    const sendBtn = document.getElementById('chat-send');
+    sendBtn.disabled = true;
 
     // Show typing indicator
     const typingEl = this.addMessage('assistant', '');
@@ -1798,80 +1913,45 @@ const ChatTab = {
     typingEl.innerHTML = '<span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span>';
 
     const ws = App.state.workspace;
-    let gotFirstChunk = false;
+    let content = '';
+    let lastScroll = 0;
+    const show = (text) => {
+      typingEl.classList.remove('typing');
+      typingEl.textContent = text;
+    };
 
     try {
       const body = { query, stream: true, reasoning_level: reasoning };
       if (sessionId) body.session_id = sessionId;
+      // Honcho uses only the UTC date; noon UTC keeps the chosen day.
+      if (asOf) body.as_of = `${asOf}T12:00:00Z`;
 
-      const response = await fetch(`/api/workspaces/${ws.id}/peers/${peerId}/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let content = '';
-      let lastScroll = 0;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop();
-
-        const clearTypingIndicator = () => {
-          if (!gotFirstChunk) {
-            typingEl.classList.remove('typing');
-            typingEl.innerHTML = '';
-            gotFirstChunk = true;
-          }
-        };
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const data = line.slice(6);
-            if (data === '[DONE]') continue;
-            try {
-              const parsed = JSON.parse(data);
-              const chunk = parsed.delta?.content || parsed.content || '';
-              if (chunk) {
-                clearTypingIndicator();
-                content += chunk;
-                typingEl.textContent = content;
-                const now = Date.now();
-                if (now - lastScroll > 100) {
-                  typingEl.scrollIntoView({ behavior: 'smooth', block: 'end' });
-                  lastScroll = now;
-                }
-              }
-            } catch {
-              clearTypingIndicator();
-              content += data;
-              typingEl.textContent = content;
-            }
-          } else if (line.trim() && !line.startsWith(':')) {
-            clearTypingIndicator();
-            content += line;
-            typingEl.textContent = content;
-          }
+      const response = await App.request(`workspaces/${ws.id}/peers/${peerId}/chat`, { body, signal: abort.signal });
+      await App.readEvents(response, (data) => {
+        if (data === '[DONE]') return;
+        let chunk = data;
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed && typeof parsed === 'object') chunk = parsed.delta?.content || parsed.content || '';
+        } catch {}
+        if (!chunk) return;
+        content += chunk;
+        show(content);
+        if (Date.now() - lastScroll > 100) {
+          typingEl.scrollIntoView({ behavior: 'smooth', block: 'end' });
+          lastScroll = Date.now();
         }
-      }
-
-      if (!content) typingEl.textContent = '(No response)';
+      });
+      if (!content) show('(No response)');
     } catch (e) {
-      typingEl.classList.remove('typing');
-      typingEl.textContent = `Error: ${e.message}`;
+      if (abort.signal.aborted) return;
+      show(`${content ? `${content}\n\n` : ''}Error: ${App.errorText(e)}`);
+    } finally {
+      if (this._abort === abort) {
+        this._abort = null;
+        sendBtn.disabled = false;
+      }
     }
-
-    this.streaming = false;
-    document.getElementById('chat-send').disabled = false;
   },
 
   addMessage(role, content) {
@@ -1897,13 +1977,11 @@ const ConclusionsTab = {
   },
 
   resetState() {
-    this.state.items = [];
-    this.state.currentPeerId = null;
+    this.state = { items: [], currentPeerId: null, currentQuery: null, truncated: false };
     App.state.conclusionPage = 1;
   },
 
-  async render(el) {
-    this.resetState();
+  render(el) {
     el.innerHTML = `
       <div class="tab-header">
         <div class="flex items-center justify-between">
@@ -1914,113 +1992,87 @@ const ConclusionsTab = {
           <button class="btn btn-ghost" data-action="view-trash">View Trash</button>
         </div>
       </div>
+      <div></div>
+    `;
+    this.mount(el.lastElementChild);
+  },
+
+  /* Builds search and results in *el*, for *fixedPeer* (the peer panel) or for a peer picked here. */
+  mount(el, fixedPeer = '') {
+    const peerId = fixedPeer || App.startPeer();
+    el.innerHTML = `
       <div class="search-bar">
+        ${fixedPeer ? `<input type="hidden" id="conclusion-peer" value="${App.escapeAttr(peerId)}">` : `
         <select class="input" id="conclusion-peer" style="max-width:250px" aria-label="Select peer">
-          <option value="">Select peer...</option>
-          ${App.state.peers.map(p => `<option value="${App.escapeHtml(p.id)}">${App.escapeHtml(p.id)}</option>`).join('')}
-        </select>
-        <input type="text" class="input" id="conclusion-search" placeholder="Semantic search (select a peer first)..." disabled aria-label="Search conclusions">
-        <button class="btn btn-primary" id="conclusion-search-btn" data-action="search-conclusions" disabled>Search</button>
+          ${App.state.peers.length ? '' : '<option value="">No peers yet</option>'}
+          ${App.state.peers.map(p => `<option value="${App.escapeAttr(p.id)}" ${p.id === peerId ? 'selected' : ''}>${App.escapeHtml(p.id)}</option>`).join('')}
+        </select>`}
+        <input type="search" class="input" id="conclusion-search" placeholder="Search by word or meaning..." aria-label="Search conclusions" ${peerId ? '' : 'disabled'}>
+        <button class="btn btn-primary" id="conclusion-search-btn" data-action="search-conclusions" ${peerId ? '' : 'disabled'}>Search</button>
       </div>
       <div id="conclusion-results">
-        <div class="empty-state">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:32px;height:32px"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-          <h3>Select a peer</h3>
-          <p>Choose a peer to view their conclusions, or use semantic search</p>
-        </div>
+        <div class="empty-state"><h3>No peers yet</h3><p>Conclusions appear once peers have talked</p></div>
       </div>
     `;
-
-    const peerSelect = document.getElementById('conclusion-peer');
-    const searchInput = document.getElementById('conclusion-search');
-    const searchBtn = document.getElementById('conclusion-search-btn');
-
-    peerSelect.addEventListener('change', () => {
-      const enabled = peerSelect.value !== '';
-      searchInput.disabled = !enabled;
-      searchBtn.disabled = !enabled;
-      if (enabled) {
-        this.resetState();
-        this.state.currentPeerId = peerSelect.value;
-        App.state.conclusionPage = 1;
-        this.loadConclusions(peerSelect.value);
-      }
-    });
-  },
-
-  async loadConclusions(peerId) {
-    const ws = App.state.workspace;
-    const results = document.getElementById('conclusion-results');
-    if (!results) return;
-
-    results.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Loading...</div>';
-
-    try {
-      const data = await App.api(`workspaces/${ws.id}/conclusions/list/all`, {
-        body: {
-          filters: { observer_id: peerId },
-        }
+    document.getElementById('conclusion-search').addEventListener('keydown', (e) => { if (e.key === 'Enter') this.search(); });
+    if (!fixedPeer) {
+      const select = document.getElementById('conclusion-peer');
+      select.addEventListener('change', () => {
+        App.rememberPeer(select.value);
+        App.noteRoute('conclusions', select.value);
+        document.getElementById('conclusion-search').value = '';
+        this.loadConclusions(select.value);
       });
-      this.state.items = data.conclusions || [];
-      this.state.currentQuery = null;
-      this.renderResults(results, this.state.items);
-    } catch {
-      results.innerHTML = '<div class="text-sm text-muted">Failed to load conclusions</div>';
     }
+    if (peerId) this.loadConclusions(peerId);
   },
 
-  async search() {
+  loadConclusions(peerId) {
+    return this.fetchInto(peerId, null, 'Loading...');
+  },
+
+  search() {
     const peerId = document.getElementById('conclusion-peer').value;
     const query = document.getElementById('conclusion-search').value.trim();
-    if (!query || !peerId) return;
+    if (!peerId) return undefined;
+    if (!query) return this.loadConclusions(peerId);
+    return this.fetchInto(peerId, query, 'Searching...');
+  },
 
+  /* Shows a peer's conclusions; with a query, text matches first and then the
+     closest ones by meaning. A newer call replaces this.state, and an answer
+     that belongs to an older state is dropped. */
+  async fetchInto(peerId, query, label) {
     const ws = App.state.workspace;
     const results = document.getElementById('conclusion-results');
     if (!results) return;
-
-    // Reset state for new search
-    this.state.items = [];
-    this.state.currentQuery = query;
-    App.state.conclusionPage = 1;
-
-    results.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Searching...</div>';
-
+    this.resetState();
+    const state = this.state;
+    state.currentPeerId = peerId;
+    state.currentQuery = query;
+    results.innerHTML = `<div class="loading-overlay"><div class="spinner"></div> ${label}</div>`;
     try {
-      // Step 1: Semantic search for top 100 most relevant
-      const semanticItems = await App.api(`workspaces/${ws.id}/conclusions/query`, {
-        body: { query, top_k: 100, filters: { observer: peerId, observed: peerId } }
-      });
-      const semanticResults = Array.isArray(semanticItems) ? semanticItems : [];
-
-      // Filter semantic results to only keep items that actually contain the keyword
-      const queryLower = query.toLowerCase();
-      const filteredSemanticResults = semanticResults.filter(item =>
-        item.content && item.content.toLowerCase().includes(queryLower)
-      );
-      const filteredIds = new Set(filteredSemanticResults.map(c => c.id));
-
-      // Step 2: Fetch ALL conclusions and find text matches
-      const extraMatches = [];
-      const allData = await App.api(`workspaces/${ws.id}/conclusions/list/all`, {
-        body: { filters: { observer_id: peerId } }
-      });
-      const allItems = allData.conclusions || [];
-
-      for (const item of allItems) {
-        if (!filteredIds.has(item.id) && item.content && item.content.toLowerCase().includes(queryLower)) {
-          extraMatches.push(item);
-          filteredIds.add(item.id);
-        }
+      const [all, similar] = await Promise.all([
+        App.api(`workspaces/${ws.id}/conclusions/list/all`, { body: { filters: { observer_id: peerId } } }),
+        // Needs Honcho's embedding model; text matches still work without it.
+        query ? App.api(`workspaces/${ws.id}/conclusions/query`, {
+          body: { query, top_k: 25, filters: { observer: peerId, observed: peerId } },
+        }).catch(() => []) : [],
+      ]);
+      if (this.state !== state) return;
+      let items = all.conclusions || [];
+      state.truncated = !!all.truncated;
+      if (query) {
+        const q = query.toLowerCase();
+        items = items.filter(c => (c.content || '').toLowerCase().includes(q));
+        const seen = new Set(items.map(c => c.id));
+        items = items.concat((Array.isArray(similar) ? similar : []).filter(c => !seen.has(c.id)));
       }
-
-      // Combine: filtered semantic results first (more relevant), then additional text matches
-      const allResults = [...filteredSemanticResults, ...extraMatches];
-      this.state.items = allResults;
-      this.renderResults(results, allResults);
-    } catch {
-      this.state.items = [];
-      this.state.currentQuery = null;
-      results.innerHTML = '<div class="text-sm text-muted">Search failed — try a different term</div>';
+      state.items = items;
+      this.renderResults(results, items);
+    } catch (e) {
+      if (this.state !== state) return;
+      results.innerHTML = `<div class="text-sm text-muted">Failed to load conclusions: ${App.escapeHtml(App.errorText(e))}</div>`;
     }
   },
 
@@ -2037,7 +2089,7 @@ const ConclusionsTab = {
       container.innerHTML = `
         <div class="empty-state">
           <h3>No conclusions found</h3>
-          <p>Honcho hasn't drawn any conclusions about this peer yet</p>
+          <p>${this.state.currentQuery ? 'Nothing matches this search' : "This peer has not drawn any conclusions yet"}</p>
         </div>`;
       return;
     }
@@ -2051,19 +2103,19 @@ const ConclusionsTab = {
     const pageItems = items.slice(pageStart, pageStart + pageSize);
 
     container.innerHTML = `
-      <div class="text-sm text-muted mb-3">${total} conclusion${total !== 1 ? 's' : ''}</div>
+      <div class="text-sm text-muted mb-3">${total} conclusion${total !== 1 ? 's' : ''}${this.state.truncated ? ' (only the newest 5000 were read)' : ''}</div>
       <div class="flex flex-col gap-2" id="conclusion-list">
         ${pageItems.map((c, idx) => {
-          const type = this.guessType(c.content);
+          const type = c.level || 'explicit'; // Honcho's own reasoning level
           const cid = c.id || `c-${idx + pageStart}`;
           const contentHtml = query ? this.highlightKeyword(c.content, query) : App.escapeHtml(c.content);
           return `
             <div class="card" data-conclusion-id="${App.escapeAttr(cid)}">
               <div class="card-header">
                 <div class="flex items-center gap-2">
-                  <span class="conclusion-type ${type}">
+                  <span class="conclusion-type ${App.escapeAttr(type)}">
                     <span class="dot"></span>
-                    ${type}
+                    ${App.escapeHtml(type)}
                   </span>
                   <span class="text-xs text-muted">${App.formatDate(c.created_at)}</span>
                 </div>
@@ -2093,48 +2145,18 @@ const ConclusionsTab = {
     }
   },
 
-  async deleteItem(id, btnEl) {
-    const card = btnEl.closest('.card');
-    if (!card) return;
+  deleteItem(id) {
     const ws = App.state.workspace;
-
-    Modal.confirm('Delete Conclusion', `Delete this conclusion? ${ws ? `This will attempt to remove it from Honcho via ${ws.id}.` : ''}`, async () => {
-      let ok = false;
-      try {
-        // Try real deletion via Honcho API first
-        await App.api(`workspaces/${ws.id}/conclusions/${id}`, { method: 'DELETE' });
-        ok = true;
-        App.toast('Conclusion deleted', 'success');
-      } catch {
-        // Honcho may not support conclusion deletion — fall back to soft-delete
-        ok = await App.softDelete('conclusion', id);
-      }
-      if (ok) {
-        Modal.close();
-        card.style.transition = 'opacity 0.2s ease';
-        card.style.opacity = '0';
-        setTimeout(() => {
-          card.remove();
-          this.state.items = this.state.items.filter((c, i) => (c.id || `c-${i}`) !== id);
-          const list = document.getElementById('conclusion-list');
-          if (list && list.children.length === 0) {
-            const results = document.getElementById('conclusion-results');
-            results.innerHTML = `
-              <div class="empty-state">
-                <h3>No conclusions found</h3>
-                <p>Honcho hasn't drawn any conclusions about this peer yet</p>
-              </div>`;
-          }
-        }, 200);
-      }
+    const state = this.state;
+    Modal.confirm('Delete Conclusion', `Delete this conclusion from Honcho (${ws.id})? You can restore it from the trash.`, async () => {
+      await App.api(`workspaces/${ws.id}/conclusions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      Modal.close();
+      App.toast('Conclusion moved to trash', 'success');
+      if (this.state !== state) return;
+      state.items = state.items.filter(c => c.id !== id);
+      const results = document.getElementById('conclusion-results');
+      if (results) this.renderResults(results, state.items);
     });
-  },
-
-  guessType(content) {
-    const lower = (content || '').toLowerCase();
-    if (lower.startsWith('always ') || lower.startsWith('never ') || lower.includes('prefers ')) return 'explicit';
-    if (lower.includes('therefore') || lower.includes('because') || lower.includes('likely ') || lower.includes('must ')) return 'deductive';
-    return 'inductive';
   },
 
   async viewTrash() {
@@ -2162,12 +2184,12 @@ const ConclusionsTab = {
         const content = (c.content || '(no content)').substring(0, 200);
         const wid = item.workspace_id || '?';
         const deletedAt = item.deleted_at ? App.formatDateTime(item.deleted_at) : '—';
-        const type = this.guessType(c.content);
+        const type = c.level || 'explicit';
         const isTruncated = content.length < (c.content || '').length;
         return `
           <div class="trash-item" data-trash-cid="${App.escapeAttr(cid)}">
             <div class="trash-item-meta">
-              <span class="conclusion-type ${type}"><span class="dot"></span> ${type}</span>
+              <span class="conclusion-type ${App.escapeAttr(type)}"><span class="dot"></span> ${App.escapeHtml(type)}</span>
               <span class="text-xs text-muted">from <code>${App.escapeHtml(wid)}</code></span>
               <span class="text-xs text-muted">${deletedAt}</span>
             </div>
@@ -2215,25 +2237,13 @@ const ConclusionsTab = {
 
 /* ─── Messages Tab ─── */
 const MessagesTab = {
-  state: {
-    items: [],
-    offset: 0,
-    limit: 20,
-    allLoaded: false,
-    currentSessionId: null,
-    currentPeerFilter: null,
-  },
-
-  resetState() {
-    this.state.items = [];
-    this.state.offset = 0;
-    this.state.allLoaded = false;
-    this.state.currentSessionId = null;
-    this.state.currentPeerFilter = null;
-  },
+  state: { items: [], page: 0, pages: 0, sessionId: '', peerId: '' },
 
   async render(el) {
-    this.resetState();
+    this.state = { items: [], page: 0, pages: 0, sessionId: '', peerId: '' };
+    const sessions = [...App.state.sessions].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    const wanted = App.state.routeArgs[0];
+    const start = (sessions.find(s => s.id === wanted) || sessions[0])?.id;
     el.innerHTML = `
       <div class="tab-header">
         <h2>Messages</h2>
@@ -2241,89 +2251,81 @@ const MessagesTab = {
       </div>
       <div class="search-bar">
         <select class="input" id="msg-session" style="max-width:300px" aria-label="Select session">
-          <option value="">All sessions</option>
-          ${App.state.sessions.map(s => `<option value="${App.escapeHtml(s.id)}">${App.escapeHtml(s.id)}</option>`).join('')}
+          ${sessions.length ? '' : '<option value="">No sessions yet</option>'}
+          ${sessions.map(s => `<option value="${App.escapeAttr(s.id)}" ${s.id === start ? 'selected' : ''}>${App.escapeHtml(s.id)}</option>`).join('')}
         </select>
         <select class="input" id="msg-peer" style="max-width:200px" aria-label="Filter by peer">
           <option value="">All peers</option>
           ${App.state.peers.map(p => `<option value="${App.escapeHtml(p.id)}">${App.escapeHtml(p.id)}</option>`).join('')}
         </select>
-        <button class="btn btn-primary" data-action="load-messages">Load</button>
       </div>
       <div id="msg-results">
         <div class="empty-state">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:32px;height:32px"><path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"/></svg>
-          <h3>Select a session</h3>
-          <p>Choose a session to browse its messages</p>
+          <h3>No sessions yet</h3>
+          <p>Messages appear here once a session has some</p>
         </div>
       </div>
     `;
+    const select = document.getElementById('msg-session');
+    select.addEventListener('change', () => { App.noteRoute('messages', select.value); this.load(); });
+    document.getElementById('msg-peer').addEventListener('change', () => this.load());
+    this.load();
   },
 
   async load() {
     const sessionId = document.getElementById('msg-session').value;
-    const peerFilter = document.getElementById('msg-peer').value;
-    const results = document.getElementById('msg-results');
-
-    if (!sessionId) {
-      results.innerHTML = '<div class="text-sm text-muted">Please select a session</div>';
-      return;
-    }
-
-    // Reset state when loading fresh
-    this.state.items = [];
-    this.state.offset = 0;
-    this.state.allLoaded = false;
-    this.state.currentSessionId = sessionId;
-    this.state.currentPeerFilter = peerFilter;
-
-    await this.fetchMessages();
+    if (!sessionId) return;
+    this.state = { items: [], page: 0, pages: 0, sessionId, peerId: document.getElementById('msg-peer').value };
+    document.getElementById('msg-results').innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Loading...</div>';
+    await this.loadMore();
   },
 
-  async fetchMessages() {
-    const results = document.getElementById('msg-results');
-    if (!results) return;
-
-    const ws = App.state.workspace;
-    const { currentSessionId, currentPeerFilter, offset, limit } = this.state;
-
-    if (this.state.offset === 0) {
-      results.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Loading...</div>';
-    }
-
-    try {
-      const filters = {};
-      if (currentPeerFilter) filters.peer_id = currentPeerFilter;
-
-      const data = await App.api(`workspaces/${ws.id}/sessions/${currentSessionId}/messages/list`, {
-        body: { filters, limit, offset },
-      });
-
-      const newMessages = data.items || [];
-      this.state.items = offset === 0 ? newMessages : [...this.state.items, ...newMessages];
-      this.state.allLoaded = newMessages.length < limit;
-      this.renderMessages(results, this.state.items);
-    } catch {
-      results.innerHTML = '<div class="text-sm text-muted">Failed to load messages</div>';
-    }
-  },
-
+  /* Loads the next page. Honcho pages with ?page= and ?size=. */
   async loadMore() {
-    this.state.offset = this.state.items.length;
-    await this.fetchMessages();
+    const state = this.state;
+    const ws = App.state.workspace;
+    const results = document.getElementById('msg-results');
+    const button = results.querySelector('.btn-load-more');
+    if (button) button.disabled = true;
+    try {
+      const data = await App.api(`workspaces/${ws.id}/sessions/${state.sessionId}/messages/list?page=${state.page + 1}&size=50`, {
+        body: { filters: state.peerId ? { peer_id: state.peerId } : {} },
+      });
+      if (this.state !== state) return; // another load started meanwhile
+      state.items = state.items.concat(data.items || []);
+      state.page += 1;
+      state.pages = data.pages ?? state.page;
+      this.renderMessages(results);
+    } catch (e) {
+      if (this.state !== state) return;
+      if (button) {
+        button.disabled = false;
+        App.toast(`Failed to load messages: ${App.errorText(e)}`, 'error');
+      } else {
+        results.innerHTML = `<div class="text-sm text-muted">Failed to load messages: ${App.escapeHtml(App.errorText(e))}</div>`;
+      }
+    }
   },
 
-  renderMessages(container, messages) {
-    if (messages.length === 0) {
-      container.innerHTML = '<div class="text-sm text-muted">No messages found</div>';
-      return;
-    }
+  /* Hidden messages among those loaded. */
+  hiddenHere() {
+    return this.state.items.map(m => m.id).filter(id => App.state.hidden.messages.includes(id));
+  },
 
-    const loadMoreHtml = this.state.allLoaded ? '' : `
+  renderMessages(container) {
+    const hidden = this.hiddenHere();
+    const messages = this.state.items.filter(m => !hidden.includes(m.id));
+    const note = App.hiddenNote('message', hidden.length);
+    const loadMoreHtml = this.state.page >= this.state.pages ? '' : `
       <div class="load-more-wrap">
         <button class="btn-load-more" data-action="load-more-messages">Load More</button>
       </div>
     `;
+    if (messages.length === 0) {
+      container.innerHTML = `<div class="text-sm text-muted">No messages found</div>${loadMoreHtml}${note}`;
+      return;
+    }
 
     container.innerHTML = `
       <div class="text-sm text-muted mb-3">${messages.length} message${messages.length !== 1 ? 's' : ''}</div>
@@ -2331,8 +2333,8 @@ const MessagesTab = {
         <table>
           <thead><tr><th>Peer</th><th>Content</th><th>Tokens</th><th>Time</th><th></th></tr></thead>
           <tbody>
-            ${messages.map((m, idx) => {
-              const mid = m.id || `m-${idx}`;
+            ${messages.map((m) => {
+              const mid = m.id;
               return `
                 <tr data-message-id="${App.escapeAttr(mid)}">
                   <td><code>${App.escapeHtml(m.peer_id)}</code></td>
@@ -2340,7 +2342,7 @@ const MessagesTab = {
                   <td class="mono">${m.token_count || '—'}</td>
                   <td class="mono">${App.formatDateTime(m.created_at)}</td>
                   <td>
-                    <button class="btn-delete-inline" data-action="delete-message" data-id="${App.escapeAttr(mid)}" title="Delete message">&times;</button>
+                    <button class="btn-delete-inline" data-action="delete-message" data-id="${App.escapeAttr(mid)}" title="Hide message">&times;</button>
                   </td>
                 </tr>
               `;
@@ -2348,135 +2350,143 @@ const MessagesTab = {
           </tbody>
         </table>
       </div>
-      ${loadMoreHtml}
+      ${loadMoreHtml}${note}
     `;
   },
 
-  async deleteItem(id, btnEl) {
-    const row = btnEl.closest('tr');
-    if (!row) return;
-    const ws = App.state.workspace;
-
-    Modal.confirm('Delete Message', `Delete this message? This will be removed locally.`, async () => {
-      // Honcho does not natively support message deletion — use soft-delete
-      const ok = await App.softDelete('message', id);
-      if (ok) {
-        Modal.close();
-        row.style.transition = 'opacity 0.2s ease';
-        row.style.opacity = '0';
-        setTimeout(() => {
-          row.remove();
-          this.state.items = this.state.items.filter((m, i) => (m.id || `m-${i}`) !== id);
-          const tbody = document.querySelector('#msg-results tbody');
-          if (tbody && tbody.children.length === 0) {
-            const results = document.getElementById('msg-results');
-            results.innerHTML = '<div class="text-sm text-muted">No messages found</div>';
-          }
-        }, 200);
-      }
-    });
+  deleteItem(id) {
+    Modal.confirm('Hide Message', 'Hide this message? Honcho cannot delete single messages, so it stays there and only disappears from Hombre.', async () => {
+      if (!await App.softDelete('message', id)) return;
+      Modal.close();
+      const results = document.getElementById('msg-results');
+      if (results) this.renderMessages(results);
+    }, 'Hide');
   }
 };
 
 /* ─── Honcho Logs ─── */
 const HonchoLogs = {
-  _eventSource: null,
+  _abort: null, // set while a stream is open
+  _level: '',   // level of the last line
+  MAX_LINES: 5000,
 
-  start() {
-    const container = document.getElementById('log-container');
-    const tail = document.getElementById('log-tail');
-    const output = document.getElementById('log-output');
-    const startBtn = document.getElementById('log-start');
-    const stopBtn = document.getElementById('log-stop');
-    if (!container || !tail || !output) return;
+  controlsHtml() {
+    return `
+      <div class="log-controls">
+        <select id="log-container" class="input" style="max-width:290px" aria-label="Select container">
+          <option value="deriver">Deriver (background worker)</option>
+          <option value="api">API Server</option>
+        </select>
+        <button class="btn btn-primary btn-sm" id="log-start" data-action="log-start">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          Start
+        </button>
+        <button class="btn btn-ghost btn-sm" id="log-stop" data-action="log-stop" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+          Stop
+        </button>
+        <button class="btn btn-ghost btn-sm" id="log-clear" data-action="log-clear">Clear</button>
+        <button class="btn btn-ghost btn-sm" data-action="log-download">Download</button>
+        <select id="log-tail" class="input" style="max-width:180px" aria-label="Tail size">
+          <option value="100">Last 100 lines</option>
+          <option value="200" selected>Last 200 lines</option>
+          <option value="500">Last 500 lines</option>
+          <option value="1000">Last 1000 lines</option>
+        </select>
+      </div>
+      <div class="log-controls">
+        <input type="search" class="input" id="log-filter" placeholder="Filter lines..." aria-label="Filter log lines">
+        <label class="log-errors-only"><input type="checkbox" id="log-errors-only"> Errors only</label>
+      </div>
+      <div id="log-output" class="log-output" tabindex="0" aria-label="Log output"></div>
+    `;
+  },
 
-    // Close any existing stream first
-    this.stop();
-
-    const containerName = container.value;
-    const tailLines = tail.value;
-    const url = `/api/honcho/logs/${encodeURIComponent(containerName)}?tail=${tailLines}`;
-
-    output.innerHTML = '<div class="log-line text-muted">Connecting to log stream...</div>';
-
-    try {
-      this._eventSource = new EventSource(url);
-    } catch (e) {
-      output.innerHTML = `<div class="log-line error">Failed to connect: ${App.escapeHtml(e.message)}</div>`;
-      return;
+  /* Call once the controls are in the page. */
+  bind() {
+    const refilter = () => {
+      const output = document.getElementById('log-output');
+      for (const line of output.children) this.applyFilter(line);
+      output.scrollTop = output.scrollHeight;
+    };
+    document.getElementById('log-filter').addEventListener('input', refilter);
+    document.getElementById('log-errors-only').addEventListener('change', refilter);
+    for (const id of ['log-container', 'log-tail']) {
+      document.getElementById(id).addEventListener('change', () => { if (this._abort) this.start(); });
     }
+  },
 
-    this._eventSource.onopen = () => {
-      // Clear the "Connecting..." message
-      const firstLine = output.querySelector('.log-line.text-muted');
-      if (firstLine && firstLine.textContent.includes('Connecting')) {
-        firstLine.remove();
-      }
-    };
+  applyFilter(line) {
+    const text = document.getElementById('log-filter').value.trim().toLowerCase();
+    const errorsOnly = document.getElementById('log-errors-only').checked;
+    line.classList.toggle('hidden', !line.classList.contains('notice')
+      && ((errorsOnly && !line.classList.contains('error')) || !line.textContent.toLowerCase().includes(text)));
+  },
 
-    this._eventSource.onmessage = (event) => {
-      const text = event.data;
-      if (!text) return;
+  /* A traceback is many lines and only some say "error": its other lines are
+     indented, and take the level of the line above. */
+  level(line, previous) {
+    if (/\b(ERROR|CRITICAL|FATAL)\b|^Traceback|^[\w.]*(Error|Exception)\b/i.test(line)) return 'error';
+    if (/\bWARN(ING)?\b/i.test(line)) return 'warning';
+    return /^\s/.test(line) ? previous : '';
+  },
 
-      // Remove "Connecting..." placeholder if still present
-      const placeholder = output.querySelector('.log-line.text-muted');
-      if (placeholder && placeholder.textContent.includes('Connecting')) {
-        placeholder.remove();
-      }
+  download() {
+    const lines = [...document.getElementById('log-output').children].filter(l => !l.classList.contains('hidden'));
+    if (!lines.length) { App.toast('No log lines to download', 'warning'); return; }
+    const url = URL.createObjectURL(new Blob([lines.map(l => l.textContent).join('\n')], { type: 'text/plain' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `honcho-${document.getElementById('log-container').value}-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.log`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
 
-      // Split multi-line data into individual lines
-      const lines = text.split('\n');
-      for (const line of lines) {
-        const div = document.createElement('div');
-        div.className = 'log-line';
-        const upper = line.toUpperCase();
-        if (upper.includes('ERROR')) div.classList.add('error');
-        else if (upper.includes('WARNING') || upper.includes('WARN')) div.classList.add('warning');
-        div.textContent = line;
-        output.appendChild(div);
-      }
+  /* fetch, not EventSource: that cannot send the sign-in token, and reconnects
+     (repeating the tail) each time a stopped container ends the stream. */
+  async start() {
+    const output = document.getElementById('log-output');
+    if (!output) return;
+    this.stop();
+    const abort = this._abort = new AbortController();
+    this.setRunning(true);
+    output.innerHTML = '';
+    const container = encodeURIComponent(document.getElementById('log-container').value);
+    const tail = encodeURIComponent(document.getElementById('log-tail').value);
+    try {
+      const response = await App.request(`honcho/logs/${container}?tail=${tail}`, { method: 'GET', signal: abort.signal });
+      await App.readEvents(response, (line) => this.append(output, line));
+      this.append(output, '--- Stream ended. Click Start to reconnect. ---', 'warning notice');
+    } catch (e) {
+      if (!abort.signal.aborted) this.append(output, `--- Connection lost: ${App.errorText(e)} ---`, 'warning notice');
+    }
+    if (this._abort === abort) this.stop();
+  },
 
-      // Auto-scroll only if user is already near the bottom
-      const threshold = 80;
-      const nearBottom = output.scrollHeight - output.scrollTop - output.clientHeight < threshold;
-      if (nearBottom) {
-        output.scrollTop = output.scrollHeight;
-      }
-    };
+  append(output, line, cls) {
+    if (!line) return;
+    const nearBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 80;
+    const div = document.createElement('div');
+    this._level = cls ? '' : this.level(line, this._level);
+    div.className = `log-line ${cls || this._level}`;
+    div.textContent = line;
+    output.appendChild(div);
+    this.applyFilter(div);
+    while (output.childElementCount > this.MAX_LINES) output.firstElementChild.remove();
+    if (nearBottom) output.scrollTop = output.scrollHeight;
+  },
 
-    this._eventSource.onerror = () => {
-      // EventSource auto-retries; only show error if we were connected and then lost it
-      if (this._eventSource && this._eventSource.readyState === EventSource.CLOSED) {
-        const div = document.createElement('div');
-        div.className = 'log-line warning';
-        div.textContent = '--- Connection lost. Click Start to reconnect. ---';
-        output.appendChild(div);
-        output.scrollTop = output.scrollHeight;
-      }
-    };
-
-    // Update button states
-    if (startBtn) startBtn.disabled = true;
-    if (stopBtn) stopBtn.disabled = false;
-    container.disabled = true;
-    tail.disabled = true;
+  setRunning(on) {
+    for (const [id, disabled] of [['log-start', on], ['log-stop', !on]]) {
+      const el = document.getElementById(id);
+      if (el) el.disabled = disabled;
+    }
   },
 
   stop() {
-    if (this._eventSource) {
-      this._eventSource.close();
-      this._eventSource = null;
-    }
-
-    const startBtn = document.getElementById('log-start');
-    const stopBtn = document.getElementById('log-stop');
-    const container = document.getElementById('log-container');
-    const tail = document.getElementById('log-tail');
-
-    if (startBtn) startBtn.disabled = false;
-    if (stopBtn) stopBtn.disabled = true;
-    if (container) container.disabled = false;
-    if (tail) tail.disabled = false;
+    this._abort?.abort();
+    this._abort = null;
+    this.setRunning(false);
   },
 
   clear() {
@@ -2488,25 +2498,10 @@ const HonchoLogs = {
 /* ─── Settings Tab ─── */
 const SettingsTab = {
   dirty: {},
-  original: {},
   users: [],
-  usersDirty: false,
-  _syncTimer: null,
-  mergeState: {
-    sourceWorkspace: '',
-    targetWorkspace: '',
-    conflictStrategy: 'rename',
-    previewResult: null,
-    canExecute: false,
-  },
+  merge: null, // the previewed merge: { source, target, strategy, result }
 
   async render(el) {
-    // Clear any existing sync timer
-    if (this._syncTimer) {
-      clearInterval(this._syncTimer);
-      this._syncTimer = null;
-    }
-
     el.innerHTML = `
       <div class="tab-header">
         <h2>Settings</h2>
@@ -2515,113 +2510,35 @@ const SettingsTab = {
       <div class="loading-overlay"><div class="spinner"></div> Loading settings...</div>
     `;
 
-    // Load users and settings in parallel
-    const [settingsResult, usersResult, supabaseResult] = await Promise.allSettled([
-      fetch('/api/settings/read'),
-      fetch('/api/settings/users'),
-      fetch('/api/settings/supabase'),
+    const get = (path) => App.api(path, { method: 'GET' });
+    const [settings, users, supabase] = await Promise.allSettled([
+      get('settings/read'), get('settings/users'), get('settings/supabase'),
     ]);
+    if (!el.isConnected) return;
 
-    // Handle settings load
-    if (settingsResult.status === 'rejected' || !settingsResult.value.ok) {
-      let msg = 'Failed to load settings';
-      try {
-        const err = settingsResult.value ? await settingsResult.value.json() : {};
-        if (err.detail === 'env_file_not_found') msg = 'env_file_not_found';
-      } catch {}
-      if (msg === 'env_file_not_found') {
-        el.innerHTML = `
-          <div class="tab-header"><h2>Settings</h2><p>Configure dashboard access and Honcho server models</p></div>
-          <div class="empty-state">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
-            <h3>Configuration file not found</h3>
-            <p>Set HONCHO_ENV_PATH to point to your .env file</p>
-          </div>`;
-        return;
-      }
-      el.innerHTML = `
-        <div class="tab-header"><h2>Settings</h2><p>Configure dashboard access and Honcho server models</p></div>
-        <div class="empty-state">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
-          <h3>Failed to load settings</h3>
-          <p>${App.escapeHtml(msg)}</p>
-        </div>`;
-      return;
-    }
+    this.dirty = {};
+    this.merge = null;
+    this.setUsers(users.value?.users);
+    // A section that failed to load must not be saved: blank fields would replace real data.
+    this.usersError = users.reason && App.errorText(users.reason);
+    this.supabaseError = supabase.reason && App.errorText(supabase.reason);
+    this._supabaseConfigured = supabase.value?.configured || false;
+    this._supabaseData = supabase.value?.supabase || {};
 
-    // Parse users
-    this.users = [];
-    this.usersDirty = false;
-    if (usersResult.status === 'fulfilled' && usersResult.value.ok) {
-      try {
-        const uData = await usersResult.value.json();
-        this.users = (uData.users || []).map(u => ({
-          username: u.username || '',
-          role: u.role || 'viewer',
-          password: '',
-          _existing: true,
-          _deleted: false,
-        }));
-      } catch {}
-    }
-
-    // Parse Supabase config
-    this._supabaseConfigured = false;
-    this._supabaseData = {};
-    if (supabaseResult.status === 'fulfilled' && supabaseResult.value.ok) {
-      try {
-        const sbData = await supabaseResult.value.json();
-        this._supabaseConfigured = sbData.configured || false;
-        this._supabaseData = sbData.supabase || {};
-      } catch {}
-    }
-
-    try {
-      const data = await settingsResult.value.json();
-      this.original = this.flattenSections(data.sections);
-      this.dirty = {};
-      this.renderSections(el, data.sections);
-
-      // Populate Supabase fields
-      const sbUrl = document.getElementById('supabase-url');
-      const sbKey = document.getElementById('supabase-key');
-      const sbServiceKey = document.getElementById('supabase-service-key');
-      if (sbUrl) sbUrl.value = this._supabaseData.SUPABASE_URL || '';
-      if (sbKey) sbKey.value = this._supabaseData.SUPABASE_KEY || '';
-      if (sbServiceKey) sbServiceKey.value = this._supabaseData.SUPABASE_SERVICE_KEY || '';
-    } catch (e) {
-      el.innerHTML = `
-        <div class="tab-header"><h2>Settings</h2><p>Configure dashboard access and Honcho server models</p></div>
-        <div class="empty-state">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
-          <h3>Failed to load settings</h3>
-          <p>${App.escapeHtml(e.message)}</p>
-        </div>`;
-    }
+    // The other sections do not need Honcho's env file, so they always show.
+    const NOTICES = {
+      settings_not_configured: 'Honcho server settings are off: set HONCHO_ENV_PATH to the path of its .env file to edit them here.',
+      env_file_not_found: 'Honcho server settings are unavailable: no file at HONCHO_ENV_PATH.',
+    };
+    this.honchoNotice = settings.status === 'fulfilled' ? ''
+      : NOTICES[settings.reason.message] || `Honcho server settings failed to load: ${App.errorText(settings.reason)}`;
+    this.renderSections(el, settings.value?.sections);
   },
 
-  flattenSections(sections) {
-    const flat = {};
-    for (const [key, val] of Object.entries(sections)) {
-      if (typeof val === 'object' && val !== null && !Array.isArray(val)) {
-        // Flat sections (all values are strings) — store directly
-        const allStrings = Object.values(val).every(v => typeof v === 'string');
-        if (allStrings && Object.keys(val).length > 0) {
-          Object.assign(flat, val);
-        } else if ('MODEL_CONFIG__MODEL' in val || Object.keys(val).some(k => k.startsWith('LLM_'))) {
-          Object.assign(flat, val);
-        } else {
-          for (const [subKey, subVal] of Object.entries(val)) {
-            if (typeof subVal === 'object' && subVal !== null) {
-              Object.assign(flat, subVal);
-            } else {
-              flat[`${key}.${subKey}`] = subVal;
-            }
-          }
-        }
-      }
-    }
-    return flat;
+  setUsers(users) {
+    this.users = (users || []).map(u => ({
+      username: u.username || '', role: u.role || 'viewer', password: '', _existing: true,
+    }));
   },
 
   renderSections(el, sections) {
@@ -2644,7 +2561,8 @@ const SettingsTab = {
     // Supabase section
     html += this.renderSupabaseSection();
 
-    for (const def of sectionDefs) {
+    if (!sections) html += `<div class="card text-sm text-muted">${App.escapeHtml(this.honchoNotice)}</div>`;
+    for (const def of sections ? sectionDefs : []) {
       const sectionData = sections[def.key];
       const dirtyKeys = this.getSectionDirtyKeys(def.key, sectionData);
       const dirtyDot = dirtyKeys.length > 0 ? '<span class="settings-dirty-dot"></span>' : '';
@@ -2676,7 +2594,7 @@ const SettingsTab = {
     // Honcho Logs section
     html += this.renderHonchoLogsSection();
 
-    html += `
+    html += !sections ? '</div>' : `
       <div class="settings-sticky-bar">
         <button class="btn btn-ghost" data-action="settings-backup">Create Backup</button>
         <button class="btn btn-ghost" data-action="settings-restore">Restore Backup</button>
@@ -2689,30 +2607,27 @@ const SettingsTab = {
     this.updateDirtyIndicators(el);
   },
 
+  loadError(message) {
+    return `<div class="text-sm" style="color:var(--destructive);padding:8px 0">Failed to load: ${App.escapeHtml(message)}. Open Settings again to retry.</div>`;
+  },
+
+  credentialRows() {
+    if (this.usersError) return this.loadError(this.usersError);
+    if (this.users.length === 0) {
+      return '<div class="text-sm text-muted" style="padding:8px 0">No users configured in Hombre. Set DASHBOARD_USER and DASHBOARD_PASSWORD (or DASHBOARD_USERS) to turn on the login.</div>';
+    }
+    return this.users.map((u, idx) => `
+      <div class="credentials-row">
+        <input type="text" class="input" placeholder="username" value="${App.escapeAttr(u.username)}" data-cred-field="username" aria-label="Username" ${u._existing ? 'readonly' : ''}>
+        <select class="input" data-cred-field="role" aria-label="Role">
+          ${['admin', 'editor', 'viewer'].map(r => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${r[0].toUpperCase()}${r.slice(1)}</option>`).join('')}
+        </select>
+        <input type="password" class="input" placeholder="${u._existing ? 'unchanged' : 'at least 8 characters'}" value="${App.escapeAttr(u.password)}" data-cred-field="password" aria-label="Password" autocomplete="new-password">
+        <button class="btn-delete-inline" data-action="credential-delete" data-credential-idx="${idx}" title="Remove user">&times;</button>
+      </div>`).join('');
+  },
+
   renderCredentialsSection() {
-    const visibleUsers = this.users.filter(u => !u._deleted);
-    const rows = visibleUsers.map((u, idx) => {
-      const isNew = !u._existing;
-      const displayName = isNew ? '' : App.escapeHtml(u.username);
-      const pwPlaceholder = isNew ? '' : '••••';
-      return `
-        <div class="credentials-row" data-credential-idx="${idx}">
-          <input type="text" class="input" placeholder="username" value="${displayName}" data-cred-field="username" ${u._existing ? 'readonly' : ''}>
-          <select class="input" data-cred-field="role">
-            <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Admin</option>
-            <option value="editor" ${u.role === 'editor' ? 'selected' : ''}>Editor</option>
-            <option value="viewer" ${u.role === 'viewer' ? 'selected' : ''}>Viewer</option>
-          </select>
-          <input type="password" class="input" placeholder="${pwPlaceholder}" value="" data-cred-field="password">
-          <button class="btn-delete-inline" data-action="credential-delete" data-credential-idx="${idx}" title="Remove user">&times;</button>
-        </div>
-      `;
-    }).join('');
-
-    const noUsers = visibleUsers.length === 0
-      ? '<div class="text-sm text-muted" style="padding:8px 0">No users configured. Add a user to enable dashboard access.</div>'
-      : '';
-
     return `
       <div class="accordion open" data-section="credentials">
         <div class="accordion-header" data-action="toggle-accordion">
@@ -2724,12 +2639,11 @@ const SettingsTab = {
         <div class="accordion-body">
           <div class="accordion-content">
             <div class="credentials-list" id="credentials-list">
-              ${rows}
+              ${this.credentialRows()}
             </div>
-            ${noUsers}
             <div class="flex gap-2 mt-3">
-              <button class="btn btn-ghost" data-action="credential-add">+ Add User</button>
-              <button class="btn btn-primary" data-action="credential-save">Save Credentials</button>
+              <button class="btn btn-ghost" data-action="credential-add" ${this.usersError ? 'disabled' : ''}>+ Add User</button>
+              <button class="btn btn-primary" data-action="credential-save" ${this.usersError ? 'disabled' : ''}>Save Credentials</button>
             </div>
           </div>
         </div>
@@ -2737,17 +2651,23 @@ const SettingsTab = {
     `;
   },
 
-  renderSupabaseSection() {
-    const statusDot = this._supabaseConfigured
+  supabaseKeyHint(key) {
+    return this._supabaseData[key] ? `${this._supabaseData[key]} (leave blank to keep)` : 'not set';
+  },
+
+  supabaseStatus() {
+    return this._supabaseConfigured
       ? '<span class="status-dot status-dot-green"></span><span class="text-xs" style="color:var(--green)">Configured</span>'
       : '<span class="status-dot status-dot-gray"></span><span class="text-xs text-muted">Not Configured</span>';
+  },
 
+  renderSupabaseSection() {
     return `
       <div class="accordion" data-section="supabase">
         <div class="accordion-header" data-action="toggle-accordion">
           <div class="flex items-center gap-2">
             <span>⚡ Supabase</span>
-            ${statusDot}
+            <span id="supabase-status" class="flex items-center gap-2">${this.supabaseStatus()}</span>
           </div>
           <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
         </div>
@@ -2757,25 +2677,25 @@ const SettingsTab = {
             <div class="flex flex-col gap-2">
               <div class="settings-field">
                 <label>Project URL</label>
-                <input type="text" class="input" id="supabase-url" placeholder="https://your-project.supabase.co" value="">
+                <input type="text" class="input" id="supabase-url" placeholder="https://your-project.supabase.co" value="${App.escapeAttr(this._supabaseData.SUPABASE_URL)}">
               </div>
               <div class="settings-field">
                 <label>Anon Key (public)</label>
                 <div class="settings-masked">
-                  <input type="password" class="input" id="supabase-key" data-key="supabase-key" value="" placeholder="••••">
+                  <input type="password" class="input" id="supabase-key" value="" placeholder="${App.escapeAttr(this.supabaseKeyHint('SUPABASE_KEY'))}">
                   <button class="settings-mask-toggle" data-action="toggle-mask" data-key="supabase-key">show</button>
                 </div>
               </div>
               <div class="settings-field">
                 <label>Service Role Key (secret)</label>
                 <div class="settings-masked">
-                  <input type="password" class="input" id="supabase-service-key" data-key="supabase-service-key" value="" placeholder="••••">
+                  <input type="password" class="input" id="supabase-service-key" value="" placeholder="${App.escapeAttr(this.supabaseKeyHint('SUPABASE_SERVICE_KEY'))}">
                   <button class="settings-mask-toggle" data-action="toggle-mask" data-key="supabase-service-key">show</button>
                 </div>
               </div>
             </div>
             <div class="flex gap-2 mt-3">
-              <button class="btn btn-primary" data-action="supabase-save">Save Supabase Config</button>
+              <button class="btn btn-primary" data-action="supabase-save" ${this.supabaseError ? 'disabled' : ''}>Save Supabase Config</button>
             </div>
           </div>
         </div>
@@ -2839,190 +2759,76 @@ const SettingsTab = {
   },
 
   addUser() {
-    // Before adding, save any current form state
     this.collectUsersFromDOM();
-    this.users.push({ username: '', role: 'viewer', password: '', _existing: false, _deleted: false });
+    this.users.push({ username: '', role: 'viewer', password: '', _existing: false });
     this.renderCredentialList();
   },
 
   deleteUser(idx) {
     this.collectUsersFromDOM();
-    const visibleUsers = this.users.filter(u => !u._deleted);
-    const target = visibleUsers[idx];
-    if (target) {
-      if (target._existing) {
-        target._deleted = true;
-      } else {
-        // Remove brand-new users entirely
-        const realIdx = this.users.indexOf(target);
-        this.users.splice(realIdx, 1);
-      }
-    }
+    this.users.splice(idx, 1);
     this.renderCredentialList();
   },
 
   collectUsersFromDOM() {
-    const visibleUsers = this.users.filter(u => !u._deleted);
-    const rows = document.querySelectorAll('.credentials-row');
-    rows.forEach((row, idx) => {
-      const u = visibleUsers[idx];
-      if (!u) return;
-      const usernameInput = row.querySelector('[data-cred-field="username"]');
-      const roleSelect = row.querySelector('[data-cred-field="role"]');
-      const passwordInput = row.querySelector('[data-cred-field="password"]');
-      if (usernameInput) u.username = usernameInput.value.trim();
-      if (roleSelect) u.role = roleSelect.value;
-      if (passwordInput && passwordInput.value) u.password = passwordInput.value;
+    document.querySelectorAll('.credentials-row').forEach((row, idx) => {
+      const value = (field) => row.querySelector(`[data-cred-field="${field}"]`).value;
+      Object.assign(this.users[idx], { username: value('username').trim(), role: value('role'), password: value('password') });
     });
   },
 
   renderCredentialList() {
-    const container = document.getElementById('credentials-list');
-    if (!container) return;
-    const visibleUsers = this.users.filter(u => !u._deleted);
-    if (visibleUsers.length === 0) {
-      container.innerHTML = '';
-      // Also re-render to show the "no users" message
-      const section = container.closest('[data-section="credentials"]');
-      if (section) {
-        const content = section.querySelector('.accordion-content');
-        if (content) {
-          // Replace just the list and no-users msg
-          const existingMsg = content.querySelector('.text-sm.text-muted');
-          if (existingMsg) existingMsg.remove();
-          const msg = document.createElement('div');
-          msg.className = 'text-sm text-muted';
-          msg.style.cssText = 'padding:8px 0';
-          msg.textContent = 'No users configured. Add a user to enable dashboard access.';
-          content.insertBefore(msg, content.querySelector('.flex.gap-2.mt-3'));
-        }
-      }
-      return;
-    }
-    container.innerHTML = visibleUsers.map((u, idx) => {
-      const isNew = !u._existing;
-      const displayName = isNew ? '' : App.escapeHtml(u.username);
-      const pwPlaceholder = isNew ? '' : '••••';
-      return `
-        <div class="credentials-row" data-credential-idx="${idx}">
-          <input type="text" class="input" placeholder="username" value="${displayName}" data-cred-field="username" ${u._existing ? 'readonly' : ''}>
-          <select class="input" data-cred-field="role">
-            <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Admin</option>
-            <option value="editor" ${u.role === 'editor' ? 'selected' : ''}>Editor</option>
-            <option value="viewer" ${u.role === 'viewer' ? 'selected' : ''}>Viewer</option>
-          </select>
-          <input type="password" class="input" placeholder="${pwPlaceholder}" value="" data-cred-field="password">
-          <button class="btn-delete-inline" data-action="credential-delete" data-credential-idx="${idx}" title="Remove user">&times;</button>
-        </div>
-      `;
-    }).join('');
-    // Remove "no users" message if present
-    const section = container.closest('[data-section="credentials"]');
-    if (section) {
-      const noMsg = section.querySelector('.accordion-content > .text-sm.text-muted');
-      if (noMsg) noMsg.remove();
-    }
-    // Re-bind delete buttons
-    container.querySelectorAll('[data-action="credential-delete"]').forEach(btn => {
-      btn.addEventListener('click', () => this.deleteUser(parseInt(btn.dataset.credentialIdx)));
-    });
+    const list = document.getElementById('credentials-list');
+    if (list) list.innerHTML = this.credentialRows();
   },
 
   async saveUsers() {
     this.collectUsersFromDOM();
-    // Filter out users with no username (empty new rows)
-    const payload = this.users
-      .filter(u => !u._deleted && u.username)
-      .map(u => {
-        const entry = { username: u.username, role: u.role };
-        // Only send password if it was changed (not the placeholder)
-        if (u.password && u.password !== '••••') {
-          entry.password = u.password;
-        }
-        return entry;
-      });
-
+    const users = this.users.filter(u => u.username).map(u => ({
+      username: u.username, role: u.role, ...(u.password ? { password: u.password } : {}),
+    }));
     try {
-      const res = await fetch('/api/settings/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ users: payload }),
-      });
-      if (!res.ok) throw new Error(`Save failed (${res.status})`);
-
-      // Refresh users from server
-      const freshRes = await fetch('/api/settings/users');
-      if (freshRes.ok) {
-        const freshData = await freshRes.json();
-        this.users = (freshData.users || []).map(u => ({
-          username: u.username || '',
-          role: u.role || 'viewer',
-          password: '',
-          _existing: true,
-          _deleted: false,
-        }));
-      }
-      this.usersDirty = false;
-      App.toast('Credentials saved', 'success');
+      await App.api('settings/users', { body: { users } });
+      this.setUsers(users);
       this.renderCredentialList();
+      App.toast('Credentials saved', 'success');
     } catch (e) {
-      App.toast(`Failed to save credentials: ${e.message}`, 'error');
+      App.toast(`Failed to save credentials: ${App.errorText(e)}`, 'error');
     }
   },
 
+  /* The server only shows masked keys, so the key fields start blank and blank
+     means "keep". Clearing the URL turns Supabase off. */
   async saveSupabase() {
-    const url = document.getElementById('supabase-url')?.value.trim() || '';
-    const key = document.getElementById('supabase-key')?.value.trim() || '';
-    const serviceKey = document.getElementById('supabase-service-key')?.value.trim() || '';
-
+    const value = (id) => document.getElementById(id).value.trim();
+    const url = value('supabase-url');
+    const body = { SUPABASE_URL: url };
+    for (const [key, id] of [['SUPABASE_KEY', 'supabase-key'], ['SUPABASE_SERVICE_KEY', 'supabase-service-key']]) {
+      if (!url) body[key] = '';
+      else if (value(id)) body[key] = value(id);
+    }
     try {
-      const res = await fetch('/api/settings/supabase', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          SUPABASE_URL: url,
-          SUPABASE_KEY: key,
-          SUPABASE_SERVICE_KEY: serviceKey,
-        }),
-      });
-      if (!res.ok) throw new Error(`Save failed (${res.status})`);
-
-      this._supabaseConfigured = !!(url && key && serviceKey);
-      this._supabaseData = { SUPABASE_URL: url, SUPABASE_KEY: key, SUPABASE_SERVICE_KEY: serviceKey };
-
-      // Update status indicator
-      const accordion = document.querySelector('[data-section="supabase"]');
-      if (accordion) {
-        const header = accordion.querySelector('.accordion-header > .flex');
-        if (header) {
-          const dot = header.querySelector('.status-dot');
-          const label = header.querySelector('.text-xs');
-          if (dot && label) {
-            if (this._supabaseConfigured) {
-              dot.className = 'status-dot status-dot-green';
-              label.className = 'text-xs';
-              label.style.color = 'var(--green)';
-              label.textContent = 'Configured';
-            } else {
-              dot.className = 'status-dot status-dot-gray';
-              label.className = 'text-xs text-muted';
-              label.style.color = '';
-              label.textContent = 'Not Configured';
-            }
-          }
-        }
-      }
-
+      await App.api('settings/supabase', { body });
       App.toast('Supabase config saved', 'success');
+      // Only this section: the others may hold unsaved edits.
+      const saved = await App.api('settings/supabase', { method: 'GET' });
+      this._supabaseConfigured = saved.configured;
+      this._supabaseData = saved.supabase || {};
+      const status = document.getElementById('supabase-status');
+      if (!status) return;
+      status.innerHTML = this.supabaseStatus();
+      for (const [key, id] of [['SUPABASE_KEY', 'supabase-key'], ['SUPABASE_SERVICE_KEY', 'supabase-service-key']]) {
+        const input = document.getElementById(id);
+        input.value = '';
+        input.placeholder = this.supabaseKeyHint(key);
+      }
     } catch (e) {
-      App.toast(`Failed to save Supabase config: ${e.message}`, 'error');
+      App.toast(`Failed to save Supabase config: ${App.errorText(e)}`, 'error');
     }
   },
 
   renderMergeSection() {
     const workspaces = App.state.workspaces;
-    const ms = this.mergeState;
-
     const wsOptions = workspaces.map(w =>
       `<option value="${App.escapeAttr(w.id)}">${App.escapeHtml(w.id)}</option>`
     ).join('');
@@ -3034,12 +2840,10 @@ const SettingsTab = {
 
     const strategyRadios = strategyOptions.map(opt => `
       <label class="merge-strategy-option">
-        <input type="radio" name="merge-strategy" value="${opt.value}" ${ms.conflictStrategy === opt.value ? 'checked' : ''}>
+        <input type="radio" name="merge-strategy" value="${opt.value}" ${opt.value === 'rename' ? 'checked' : ''}>
         <span>${opt.label}</span>
       </label>
     `).join('');
-
-    const previewHtml = ms.previewResult ? this.renderMergePreview(ms.previewResult) : '';
 
     return `
       <div class="accordion" data-section="merge">
@@ -3053,7 +2857,7 @@ const SettingsTab = {
           <div class="accordion-content">
             <div class="merge-warning">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;flex-shrink:0"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-              <span>Merging workspaces is a destructive operation. Preview before executing.</span>
+              <span>Merging adds peers and sessions to the target and cannot be undone. Preview before executing.</span>
             </div>
 
             <div class="merge-fields">
@@ -3086,19 +2890,14 @@ const SettingsTab = {
               <button class="btn btn-primary" data-action="merge-execute" id="merge-execute-btn" disabled style="background:var(--destructive);color:#fff">Execute Merge</button>
             </div>
 
-            <div id="merge-preview-results">
-              ${previewHtml}
-            </div>
+            <div id="merge-preview-results"></div>
           </div>
         </div>
       </div>
     `;
   },
 
-  renderMergePreview(result) {
-    if (!result) return '';
-
-    const strategy = this.mergeState.conflictStrategy;
+  renderMergePreview({ result, strategy }) {
     const strategyLabel = strategy === 'skip' ? 'skipped' : 'renamed with -merged suffix';
     const strategyAction = strategy === 'skip' ? 'will be skipped (not copied)' : 'will be renamed (id-merged)';
     const strategyActionSessions = strategy === 'skip' ? 'will be skipped (not copied)' : 'will be renamed (id-merged)';
@@ -3108,7 +2907,6 @@ const SettingsTab = {
     const conflictDetails = result.conflict_details || [];
     const sessionConflicts = result.session_conflicts || [];
     const sessionsNonConflicting = result.sessions_non_conflicting || 0;
-    const sessionsConflicting = result.sessions_conflicting || 0;
 
     // Build conflict detail map for peer creation dates
     const detailMap = {};
@@ -3199,7 +2997,7 @@ const SettingsTab = {
 
     // Summary stats line
     const totalWillCopy = nonConflicting.length + sessionsNonConflicting;
-    const totalConflicts = conflicts.length + sessionConflicts;
+    const totalConflicts = conflicts.length + sessionConflicts.length;
     const totalWillSkipOrRename = totalConflicts;
 
     return `
@@ -3241,102 +3039,69 @@ const SettingsTab = {
     `;
   },
 
-  async previewMerge() {
-    const sourceId = document.getElementById('merge-source-ws')?.value;
-    const targetId = document.getElementById('merge-target-ws')?.value;
-    const strategy = document.querySelector('input[name="merge-strategy"]:checked')?.value || 'rename';
-
-    if (!sourceId || !targetId) {
-      App.toast('Select both source and target workspaces', 'warning');
-      return;
-    }
-    if (sourceId === targetId) {
-      App.toast('Source and target must be different', 'warning');
-      return;
-    }
-
-    const previewBtn = document.getElementById('merge-preview-btn');
-    const executeBtn = document.getElementById('merge-execute-btn');
-    const resultsDiv = document.getElementById('merge-preview-results');
-
-    previewBtn.disabled = true;
-    previewBtn.textContent = 'Previewing...';
-    resultsDiv.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Loading preview...</div>';
-
-    try {
-      const result = await App.api('workspaces/merge/preview', {
-        body: {
-          source_workspace_id: sourceId,
-          target_workspace_id: targetId,
-          conflict_strategy: strategy,
-        }
-      });
-
-      this.mergeState.previewResult = result;
-      this.mergeState.canExecute = true;
-      this.mergeState.sourceWorkspace = sourceId;
-      this.mergeState.targetWorkspace = targetId;
-      this.mergeState.conflictStrategy = strategy;
-
-      resultsDiv.innerHTML = this.renderMergePreview(result);
-      executeBtn.disabled = false;
-
-      previewBtn.textContent = 'Preview Merge';
-      previewBtn.disabled = false;
-    } catch (e) {
-      resultsDiv.innerHTML = `<div class="text-sm" style="color:var(--destructive)">Preview failed: ${App.escapeHtml(e.message)}</div>`;
-      previewBtn.textContent = 'Preview Merge';
-      previewBtn.disabled = false;
-      executeBtn.disabled = true;
-    }
+  /* Forgets the preview; a merge can only run exactly as previewed. */
+  clearMergePreview() {
+    this.merge = null;
+    document.getElementById('merge-preview-results').innerHTML = '';
+    document.getElementById('merge-execute-btn').disabled = true;
   },
 
-  async executeMerge() {
-    const ms = this.mergeState;
-    if (!ms.canExecute || !ms.sourceWorkspace || !ms.targetWorkspace) {
-      App.toast('Run a preview first', 'warning');
-      return;
+  async previewMerge() {
+    const source = document.getElementById('merge-source-ws').value;
+    const target = document.getElementById('merge-target-ws').value;
+    const strategy = document.querySelector('input[name="merge-strategy"]:checked').value;
+    if (!source || !target) return App.toast('Select both source and target workspaces', 'warning');
+    if (source === target) return App.toast('Source and target must be different', 'warning');
+
+    this.clearMergePreview();
+    const merge = this.merge = { source, target, strategy, result: null };
+    const btn = document.getElementById('merge-preview-btn');
+    const box = document.getElementById('merge-preview-results');
+    btn.disabled = true;
+    box.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Loading preview...</div>';
+    try {
+      const result = await App.api('workspaces/merge/preview', {
+        body: { source_workspace_id: source, target_workspace_id: target, conflict_strategy: strategy },
+      });
+      if (this.merge !== merge) return undefined; // the selection changed meanwhile
+      merge.result = result;
+      box.innerHTML = this.renderMergePreview(merge);
+      document.getElementById('merge-execute-btn').disabled = false;
+    } catch (e) {
+      if (this.merge === merge) {
+        box.innerHTML = `<div class="text-sm" style="color:var(--destructive)">Preview failed: ${App.escapeHtml(App.errorText(e))}</div>`;
+      }
+    } finally {
+      btn.disabled = false;
     }
+    return undefined;
+  },
 
-    const executeBtn = document.getElementById('merge-execute-btn');
-    const resultsDiv = document.getElementById('merge-preview-results');
-
+  executeMerge() {
+    const merge = this.merge;
+    if (!merge?.result) return;
     Modal.confirm(
       'Execute Workspace Merge',
-      `Merge "${ms.sourceWorkspace}" into "${ms.targetWorkspace}" using "${ms.conflictStrategy}" strategy? This cannot be undone.`,
+      `Merge "${merge.source}" into "${merge.target}" using "${merge.strategy}" strategy? This cannot be undone.`,
       async () => {
-        executeBtn.disabled = true;
-        executeBtn.textContent = 'Merging...';
-        resultsDiv.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Merging workspaces...</div>';
-
+        Modal.close();
+        this.clearMergePreview(); // running it twice would copy everything again
+        const box = document.getElementById('merge-preview-results');
+        box.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Merging workspaces...</div>';
         try {
-          const result = await App.api('workspaces/merge', {
-            body: {
-              source_workspace_id: ms.sourceWorkspace,
-              target_workspace_id: ms.targetWorkspace,
-              conflict_strategy: ms.conflictStrategy,
-            }
+          const r = await App.api('workspaces/merge', {
+            body: { source_workspace_id: merge.source, target_workspace_id: merge.target, conflict_strategy: merge.strategy },
           });
-
-          // Reset merge state
-          ms.previewResult = null;
-          ms.canExecute = false;
-
-          resultsDiv.innerHTML = '';
-          executeBtn.textContent = 'Execute Merge';
-          executeBtn.disabled = true;
-
-          App.toast('Merge completed successfully', 'success');
-
-          // Refresh workspace data
-          await App.loadWorkspaces();
-          App.renderTab(App.state.activeTab);
+          const errors = r.errors || [];
+          box.innerHTML = `<div class="text-sm">Copied ${r.peers_copied} peers and ${r.sessions_copied} sessions, skipped ${r.peers_skipped + r.sessions_skipped}.</div>
+            ${errors.length ? `<div class="text-sm" style="color:var(--destructive)">${errors.length} failed:<br>${errors.slice(0, 10).map(x => App.escapeHtml(x)).join('<br>')}</div>` : ''}`;
+          App.toast(errors.length ? `Merge finished with ${errors.length} error(s)` : 'Merge completed', errors.length ? 'warning' : 'success');
+          await App.loadPeersAndSessions();
         } catch (e) {
-          resultsDiv.innerHTML = `<div class="text-sm" style="color:var(--destructive)">Merge failed: ${App.escapeHtml(e.message)}</div>`;
-          executeBtn.textContent = 'Execute Merge';
-          executeBtn.disabled = false;
+          box.innerHTML = `<div class="text-sm" style="color:var(--destructive)">Merge failed: ${App.escapeHtml(App.errorText(e))}. Part of it may have been copied; preview again before retrying.</div>`;
         }
-      }
+      },
+      'Merge'
     );
   },
 
@@ -3384,7 +3149,6 @@ const SettingsTab = {
     const displayValue = this.dirty[key] !== undefined ? this.dirty[key] : value;
 
     const label = key.split('__').pop().replace(/_/g, ' ');
-    const friendlyKey = key.split('__').slice(-2).join(' > ');
 
     if (isApiKey) {
       // The server never returns key values; this is a write-only field.
@@ -3446,7 +3210,7 @@ const SettingsTab = {
 
     el.querySelectorAll('[data-action="toggle-mask"]').forEach(btn => {
       btn.addEventListener('click', () => {
-        const input = el.querySelector(`input[data-key="${btn.dataset.key}"]`);
+        const input = btn.parentElement.querySelector('input');
         if (input.type === 'password') {
           input.type = 'text';
           btn.textContent = 'hide';
@@ -3472,6 +3236,11 @@ const SettingsTab = {
     el.querySelector('[data-action="merge-preview"]')?.addEventListener('click', () => this.previewMerge());
     el.querySelector('[data-action="merge-execute"]')?.addEventListener('click', () => this.executeMerge());
 
+    el.querySelectorAll('#merge-source-ws, #merge-target-ws, input[name="merge-strategy"]').forEach(input =>
+      input.addEventListener('change', () => this.clearMergePreview()));
+
+    HonchoLogs.bind();
+
     // Credentials event handlers
     el.querySelector('[data-action="credential-add"]')?.addEventListener('click', () => this.addUser());
     el.querySelector('[data-action="credential-save"]')?.addEventListener('click', () => this.saveUsers());
@@ -3479,8 +3248,9 @@ const SettingsTab = {
     // Supabase event handlers
     el.querySelector('[data-action="supabase-save"]')?.addEventListener('click', () => this.saveSupabase());
 
-    el.querySelectorAll('[data-action="credential-delete"]').forEach(btn => {
-      btn.addEventListener('click', () => this.deleteUser(parseInt(btn.dataset.credentialIdx)));
+    el.querySelector('#credentials-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action="credential-delete"]');
+      if (btn) this.deleteUser(parseInt(btn.dataset.credentialIdx, 10));
     });
   },
 
@@ -3492,73 +3262,48 @@ const SettingsTab = {
 
   async applyAndRestart(el) {
     const applyBtn = el.querySelector('[data-action="settings-apply"]');
+    // Never write an empty value for a typed tunable or an API key: Honcho refuses
+    // to start on an empty bool/int, and the server blanks key fields.
+    const keep = (k, v) => String(v).trim() === '' && (this.FIELD_META[k] || k.includes('API_KEY'));
+    const entries = Object.entries(this.dirty);
+    const skipped = entries.filter(([k, v]) => keep(k, v)).length;
     applyBtn.disabled = true;
     applyBtn.textContent = 'Saving...';
-
     try {
-      // Blank = "leave at Honcho's default": never write an empty value for a typed
-      // tunable, because Honcho refuses to start on an empty bool/int.
-      const payload = {};
-      for (const [k, v] of Object.entries(this.dirty)) {
-        // Blank = "leave at Honcho's default": never write an empty value for a typed
-        // tunable or an API key (the server blanks key fields, so an untouched key
-        // field must not erase the key in .env).
-        if (String(v).trim() === '' && (this.FIELD_META[k] || k.includes('API_KEY'))) continue;
-        payload[k] = v;
-      }
-      const writeRes = await fetch('/api/settings/write', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ settings: payload }),
-      });
-      if (!writeRes.ok) {
-        let detail = 'Write failed';
-        try { const e = await writeRes.json(); if (e.detail) detail = String(e.detail); } catch {}
-        App.toast(detail.replace(/^invalid_value: /, ''), 'error');
-        throw new Error(detail);
-      }
-
-      applyBtn.textContent = 'Restarting...';
-      const restartRes = await fetch('/api/settings/restart', { method: 'POST' });
-      if (!restartRes.ok) throw new Error('Restart failed');
-
-      this.original = { ...this.original, ...this.dirty };
+      await App.api('settings/write', { body: { settings: Object.fromEntries(entries.filter(([k, v]) => !keep(k, v))) } });
       this.dirty = {};
-      this.updateDirtyIndicators(el);
-
-      applyBtn.textContent = 'Waiting for server...';
-      await this.waitForHealth();
-
-      applyBtn.textContent = 'Done';
-      setTimeout(() => { applyBtn.textContent = 'Save & Restart'; applyBtn.disabled = false; }, 2000);
+      if (skipped) App.toast(`${skipped} blank field(s) kept their old value. Remove them from Honcho's .env to use its defaults.`, 'warning');
+      applyBtn.textContent = 'Restarting...';
+      await this.restartHoncho('Saved');
     } catch (e) {
-      applyBtn.textContent = 'Failed';
-      setTimeout(() => { applyBtn.textContent = 'Save & Restart'; applyBtn.disabled = false; }, 2000);
+      App.toast(`Save failed: ${App.errorText(e).replace(/^invalid_value: /, '')}`, 'error');
     }
+    applyBtn.textContent = 'Save & Restart';
+    this.updateDirtyIndicators(el);
   },
 
-  async waitForHealth() {
-    const MAX_RETRIES = 30;
-    const RETRY_DELAY_MS = 2000;
-    // Use an explicit origin so the health check always goes to the same
-    // place the page was loaded from (matters when a reverse proxy is in
-    // play and only certain prefixes are forwarded).
-    const healthUrl = `${window.location.origin}/api/health`;
-    for (let i = 0; i < MAX_RETRIES; i++) {
-      try {
-        const res = await fetch(healthUrl);
-        const data = await res.json();
-        if (data.status === 'ok') return true;
-      } catch {}
-      await new Promise(r => setTimeout(r, RETRY_DELAY_MS));
+  /* Restarts Honcho and waits until it answers. *done* names what already succeeded. */
+  async restartHoncho(done) {
+    try {
+      await App.api('settings/restart', { body: {} });
+    } catch (e) {
+      App.toast(`${done}, but Hombre could not restart Honcho (${App.errorText(e)}). Restart it yourself to apply the change.`, 'warning');
+      return;
     }
-    return false;
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      try {
+        await App.api('workspaces/list?size=1', { body: {} });
+        App.toast(`${done}. Honcho is back up.`, 'success');
+        return;
+      } catch {}
+    }
+    App.toast(`${done}, but Honcho has not answered for a minute. Check its logs.`, 'error');
   },
 
   async backup(el) {
     try {
-      const res = await fetch('/api/settings/backup', { method: 'POST' });
-      if (!res.ok) throw new Error('Backup failed');
+      await App.api('settings/backup', { body: {} });
       const btn = el.querySelector('[data-action="settings-backup"]');
       btn.textContent = 'Backed up';
       setTimeout(() => { btn.textContent = 'Create Backup'; }, 2000);
@@ -3569,9 +3314,7 @@ const SettingsTab = {
 
   async restore(el) {
     try {
-      const res = await fetch('/api/settings/backups');
-      if (!res.ok) throw new Error('Failed to list backups');
-      const data = await res.json();
+      const data = await App.api('settings/backups', { method: 'GET' });
       const backups = data.backups || [];
 
       if (backups.length === 0) {
@@ -3610,24 +3353,17 @@ const SettingsTab = {
 
         Modal.close();
 
-        // Show progress
-        const progressDiv = document.createElement('div');
-        progressDiv.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Restoring...</div>';
-        document.getElementById('modal-root').appendChild(progressDiv);
-
         try {
-          await fetch('/api/settings/restore', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ filename }),
-          });
-          progressDiv.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Restarting...</div>';
-          await fetch('/api/settings/restart', { method: 'POST' });
-          setTimeout(() => this.render(el), 3000);
-        } catch {
-          progressDiv.remove();
-          App.toast('Restore failed', 'error');
+          await App.api('settings/restore', { body: { filename } });
+        } catch (e) {
+          App.toast(e.message === 'backup_is_not_honcho_env'
+            ? 'This backup holds Hombre\'s own settings, not Honcho\'s. Nothing was changed.'
+            : `Restore failed: ${App.errorText(e)}`, 'error');
+          return;
         }
+        App.toast('Backup restored, restarting Honcho...', 'info');
+        await this.restartHoncho('Backup restored');
+        if (el.isConnected) this.render(el);
       }, { confirmText: 'Restore' });
     } catch (e) {
       App.toast(`Failed to load backups: ${e.message}`, 'error');
@@ -3676,28 +3412,7 @@ const SettingsTab = {
         <div class="accordion-body">
           <div class="accordion-content">
             <div class="text-xs text-muted mb-2">Live log viewer for Honcho Docker containers. Stream logs in real time via SSE.</div>
-            <div class="log-controls">
-              <select id="log-container" class="input" style="max-width:220px" aria-label="Select container">
-                <option value="deriver">Deriver (background worker)</option>
-                <option value="api">API Server</option>
-              </select>
-              <button class="btn btn-primary btn-sm" id="log-start" data-action="log-start">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-                Start
-              </button>
-              <button class="btn btn-ghost btn-sm" id="log-stop" data-action="log-stop" disabled>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
-                Stop
-              </button>
-              <button class="btn btn-ghost btn-sm" id="log-clear" data-action="log-clear">Clear</button>
-              <select id="log-tail" class="input" style="max-width:150px" aria-label="Tail size">
-                <option value="100">Last 100 lines</option>
-                <option value="200" selected>Last 200 lines</option>
-                <option value="500">Last 500 lines</option>
-                <option value="1000">Last 1000 lines</option>
-              </select>
-            </div>
-            <div id="log-output" class="log-output"></div>
+            ${HonchoLogs.controlsHtml()}
           </div>
         </div>
       </div>
@@ -3721,13 +3436,13 @@ const SettingsTab = {
     });
 
     try {
-      const observer = (App.state.peers && App.state.peers.length > 0) ? App.state.peers[0].id : undefined;
-      await App.api('sync/trigger', { body: { workspace_id: ws.id, observer, dream_type: 'omni' } });
+      // Hombre picks the first peer Honcho can dream about.
+      await App.api('sync/trigger', { body: { workspace_id: ws.id, dream_type: 'omni' } });
       App.toast('Sync triggered successfully', 'success');
       // Auto-refresh sidebar indicator and settings tab status
       setTimeout(() => {
         App.refreshSyncIndicator();
-        if (typeof SettingsTab.refreshSyncStatus === 'function') SettingsTab.refreshSyncStatus();
+        SettingsTab.refreshSyncStatus();
       }, 2000);
     } catch (e) {
       App.toast(`Sync failed: ${e.message}`, 'error');
@@ -3761,6 +3476,7 @@ const SettingsTab = {
       const representationPending = data.pending_work_units ?? '—';
       const inProgress = data.in_progress_work_units ?? '—';
       const completed = data.completed_work_units ?? '—';
+      const failed = data.failed_work_units; // Honcho v3.9.0+
       const lastSync = data.last_sync || data.last_dream || null;
 
       const formatPending = (val) => {
@@ -3790,6 +3506,10 @@ const SettingsTab = {
             <span class="sync-label">Completed</span>
             <span class="sync-value">${formatPending(completed)}</span>
           </div>
+          ${failed !== undefined && failed !== null ? `<div class="sync-status-item">
+            <span class="sync-label">Failed</span>
+            <span class="sync-value">${formatPending(failed)}</span>
+          </div>` : ''}
         </div>
       `;
     } catch (e) {
@@ -3802,61 +3522,20 @@ const SettingsTab = {
     }
   },
 };
-   
-   
-   /* ─── Logs Tab ─── */
-   const LogsTab = {
-     state: {
-       // Minimal state for logs tab
-     },
-   
-     async render(el) {
-       el.innerHTML = `
-         <div class="tab-header">
-           <div class="flex items-center justify-between">
-             <div>
-               <h2>Honcho Logs</h2>
-               <p>Live log viewer for Honcho Docker containers</p>
-             </div>
-           </div>
-         </div>
-         <div class="log-controls">
-           <select id="log-container" class="input" style="max-width:220px" aria-label="Select container">
-             <option value="deriver">Deriver (background worker)</option>
-             <option value="api">API Server</option>
-           </select>
-           <button class="btn btn-primary btn-sm" id="log-start" data-action="log-start">
-             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-             Start
-           </button>
-           <button class="btn btn-ghost btn-sm" id="log-stop" data-action="log-stop" disabled>
-             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
-             Stop
-           </button>
-           <button class="btn btn-ghost btn-sm" id="log-clear" data-action="log-clear">Clear</button>
-           <select id="log-tail" class="input" style="max-width:150px" aria-label="Tail size">
-             <option value="100">Last 100 lines</option>
-             <option value="200" selected>Last 200 lines</option>
-             <option value="500">Last 500 lines</option>
-             <option value="1000">Last 1000 lines</option>
-           </select>
-         </div>
-         <div id="log-output" class="log-output"></div>
-       `;
-     },
-   
-     bindEvents(el) {
-       el.querySelectorAll('[data-action="log-start"]').forEach(btn => {
-         btn.addEventListener('click', () => HonchoLogs.start());
-       });
-       el.querySelectorAll('[data-action="log-stop"]').forEach(btn => {
-         btn.addEventListener('click', () => HonchoLogs.stop());
-       });
-       el.querySelectorAll('[data-action="log-clear"]').forEach(btn => {
-         btn.addEventListener('click', () => HonchoLogs.clear());
-       });
-     },
-   };
-   
-   
-   document.addEventListener('DOMContentLoaded', () => App.init());
+
+/* ─── Logs Tab ─── */
+const LogsTab = {
+  render(el) {
+    el.innerHTML = `
+      <div class="tab-header">
+        <h2>Honcho Logs</h2>
+        <p>Live log viewer for Honcho Docker containers</p>
+      </div>
+      <div class="logs-view">${HonchoLogs.controlsHtml()}</div>
+    `;
+    HonchoLogs.bind();
+    HonchoLogs.start();
+  },
+};
+
+document.addEventListener('DOMContentLoaded', () => App.init());

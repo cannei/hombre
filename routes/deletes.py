@@ -1,25 +1,20 @@
 """
-Soft-delete registry for resources that Honcho doesn't support deleting natively.
-Peers can only be soft-deleted locally.
+Soft-delete registry for resources Honcho cannot delete: peers and messages.
 
-Conclusions and messages CAN be hard-deleted via Honcho:
-  DELETE /api/workspaces/{wid}/conclusions/{cid}
-  DELETE /api/workspaces/{wid}/sessions/{sid}/messages/{mid}
-
-Workspaces and sessions can also be hard-deleted via Honcho.
+The entry only hides the resource in Hombre. Conclusions, sessions and
+workspaces are deleted in Honcho itself.
 """
 
-import json
 import logging
 import asyncio
 import os
-import tempfile
 import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from routes.jsonstore import load_json, save_json
 from routes.supabase import get_admin_client, is_admin_configured
 
 log = logging.getLogger("hombre")
@@ -53,18 +48,7 @@ class SoftDeleteRestoreRequest(BaseModel):
 
 def _load_deleted() -> dict:
     """Load the deleted resources registry from disk."""
-    if not DELETED_FILE.exists():
-        return {"peers": [], "messages": [], "conclusions": []}
-    try:
-        data = json.loads(DELETED_FILE.read_text())
-        # Ensure all keys exist
-        for key in ("peers", "messages", "conclusions"):
-            if key not in data:
-                data[key] = []
-        return data
-    except (json.JSONDecodeError, Exception) as e:
-        log.error("Failed to load deleted.json: %s", e)
-        return {"peers": [], "messages": [], "conclusions": []}
+    return load_json(DELETED_FILE, ("peers", "messages", "conclusions"))
 
 
 def _load_deleted_supabase(resource_type: str, workspace_id: str | None = None) -> list[dict]:
@@ -86,12 +70,12 @@ def _load_deleted_supabase(resource_type: str, workspace_id: str | None = None) 
         ]
     except Exception as e:
         log.error("Failed to load soft deletes from Supabase: %s", e)
-        return []
+        raise HTTPException(status_code=502, detail="soft_delete_lookup_failed") from e
 
 
 def _load_deleted_supabase_all() -> dict:
     """Load all deleted resources from Supabase, grouped by type."""
-    data = {"peers": [], "messages": [], "conclusions": []}
+    data: dict[str, list[dict]] = {}
     type_map = {"peer": "peers", "message": "messages", "conclusion": "conclusions"}
 
     for resource_type, key in type_map.items():
@@ -102,17 +86,7 @@ def _load_deleted_supabase_all() -> dict:
 
 def _save_deleted(data: dict) -> None:
     """Persist the deleted resources registry to disk atomically."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, prefix=".deleted-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(data, indent=2))
-        os.replace(tmp_path, DELETED_FILE)
-    except Exception as e:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        log.error("Failed to write deleted.json: %s", e)
-        raise HTTPException(status_code=500, detail="failed_to_save")
+    save_json(DELETED_FILE, data)
 
 
 def _save_deleted_supabase(resource_type: str, resource_id: str, workspace_id: str) -> None:
@@ -132,7 +106,7 @@ def _save_deleted_supabase(resource_type: str, resource_id: str, workspace_id: s
         ).execute()
     except Exception as e:
         log.error("Failed to save soft delete to Supabase: %s", e)
-        raise HTTPException(status_code=500, detail="failed_to_save")
+        raise HTTPException(status_code=500, detail="failed_to_save") from e
 
 
 def _delete_from_supabase(resource_type: str, resource_id: str, workspace_id: str) -> bool:
@@ -153,7 +127,7 @@ def _delete_from_supabase(resource_type: str, resource_id: str, workspace_id: st
         return bool(result.data)
     except Exception as e:
         log.error("Failed to delete from Supabase: %s", e)
-        return False
+        raise HTTPException(status_code=502, detail="soft_delete_restore_failed") from e
 
 
 def _type_to_key(resource_type: str) -> str:

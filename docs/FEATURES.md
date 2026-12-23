@@ -34,8 +34,8 @@ Hombre provides a single-page application (SPA) dashboard for managing and explo
 
 | Tab | Purpose |
 |-----|---------|
-| Overview | Workspace summary, health status, workspace management |
-| Peers | Browse peers, view/edit representations and peer cards |
+| Overview | Counts, newest sessions, latest dreams, background work, workspace management |
+| Peers | Find a peer and open its card, representation, conclusions, sessions and chat beside the list |
 | Sessions | Browse sessions, view messages, summaries, and session peer settings |
 | Messages | Browse messages across sessions with filtering |
 | Chat | Natural language queries against peer representations |
@@ -44,7 +44,7 @@ Hombre provides a single-page application (SPA) dashboard for managing and explo
 | Search | Search messages across a workspace, peer, or session |
 | Configuration | Edit per-workspace, per-peer, and per-session configuration |
 | Settings | Configure Honcho server models, providers, Supabase, and dashboard users |
-| Honcho Logs | Stream live Docker logs from Honcho `api` and `deriver` containers |
+| Honcho Logs | Stream, filter and download live Docker logs from Honcho `api` and `deriver` containers |
 
 ---
 
@@ -70,6 +70,8 @@ The Overview tab displays:
 - Total peers count
 - Total sessions count
 - Total conclusions count
+- Background work: running, up to date, or how many units failed
+- Newest sessions and latest dreams
 - List of all workspaces with creation dates
 
 ---
@@ -89,10 +91,12 @@ Peers represent participants in your workspace. They can be:
 
 ### Viewing Peer Data
 
-Click **Card** on any peer row to expand and view:
+Click a peer to open its details beside the list. The **Card** tab shows:
 
 - **Representation** — Honcho's AI-generated summary of who this peer is
 - **Peer Card** — Key traits and characteristics extracted by Honcho
+
+The **Conclusions**, **Sessions** and **Chat** tabs show the same peer's data. Each view has its own URL.
 
 ### Peer Cards
 
@@ -142,7 +146,8 @@ The Chat tab lets you query a peer's representation using natural language.
 1. Select a **peer** to query about
 2. Optionally select a **session** to scope the query
 3. Choose a **reasoning level** (minimal to max)
-4. Type your question and press **Send**
+4. Optionally set **Ask as of** (Honcho v3.9.0+): that date is treated as today, so "this week" counts back from it. It does not limit which memories are read
+5. Type your question and press **Send**
 
 ### Reasoning Levels
 
