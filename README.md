@@ -1,6 +1,8 @@
-<p align="center">
-  <img src="static/hombre_logo.jpg" alt="Hombre" width="360">
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
+  <img src="docs/assets/hero-dark.svg" width="100%" alt="Hombre: see what your Honcho server remembers">
+</picture>
 
 <p align="center">
   <img alt="Honcho" src="https://img.shields.io/badge/Honcho-v3.10.0%20checked-0f766e">
@@ -8,6 +10,15 @@
   <img alt="Docker" src="https://img.shields.io/badge/Docker-hardened%2C%20non--root-2496ed?logo=docker&amp;logoColor=white">
   <a href="https://github.com/cannei/hombre/actions/workflows/image.yml"><img alt="image build" src="https://github.com/cannei/hombre/actions/workflows/image.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-6d28d9"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#whats-inside"><b>What's inside</b></a> ·
+  <a href="#configuration"><b>Configuration</b></a> ·
+  <a href="#security"><b>Security</b></a> ·
+  <a href="#how-it-works"><b>How it works</b></a> ·
+  <a href="#docs"><b>Docs</b></a>
 </p>
 
 A self-hosted web dashboard for a [Honcho](https://honcho.dev) memory
@@ -103,12 +114,11 @@ The socket is root on the host, so do this only behind a login.
 
 ## How it works
 
-```mermaid
-flowchart LR
-  B[Browser] -->|/api/*| H[Hombre<br>FastAPI, port 5000]
-  H -->|/v3/*| C[Honcho<br>port 8000]
-  H -.->|optional| S[(Supabase)]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/map-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/map-light.svg">
+  <img src="docs/assets/map-dark.svg" width="100%" alt="The browser calls Hombre's API on port 5000. Hombre answers login, settings, export, trash and logs itself, passes the rest to Honcho on port 8000, and can use Supabase for users and trash">
+</picture>
 
 Hombre answers its own endpoints (settings, export, trash, sync, logs)
 and passes the rest of `/api/*` to Honcho. The frontend is plain
